@@ -7,6 +7,7 @@ class ClearInputsManager {
   isEligibleInput(el) {
     if (!el || el.tagName !== 'INPUT') return false;
     if (!el.classList.contains('input-field')) return false;
+    if (el.closest('.purchase-item-row, .bill-item')) return false;
     const type = (el.getAttribute('type') || 'text').toLowerCase();
     if (['hidden', 'checkbox', 'radio', 'file'].includes(type)) return false;
     return true;

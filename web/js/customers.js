@@ -13,6 +13,10 @@ class CustomersPage {
     this.importRows = [];
     this.importFileName = '';
     this.importInProgress = false;
+    this.customerStatusFilter = 'all';
+    this.customerSortBy = 'recent';
+    this.profileInvoiceFilter = 'all';
+    this.currentProfileBills = [];
   }
 
   getSearchQuery() {
@@ -813,11 +817,54 @@ class CustomersPage {
       return { ...customer, outstanding };
     });
 
-    const filteredRows = query
-      ? rows.filter((c) => (c.name || '').toLowerCase().includes(query))
-      : rows;
+    // Update count badges on filter pills
+    const countAll = rows.length;
+    const countDue = rows.filter((c) => c.outstanding > 0).length;
+    const countAdvance = rows.filter((c) => (c.creditBalance || 0) > 0).length;
+    const countPaid = rows.filter((c) => c.outstanding <= 0 && (!c.creditBalance || c.creditBalance <= 0)).length;
 
-    return this.sortCustomersByCreatedAt(filteredRows);
+    const elAll = document.getElementById('cust-count-all');
+    const elDue = document.getElementById('cust-count-due');
+    const elAdvance = document.getElementById('cust-count-advance');
+    const elPaid = document.getElementById('cust-count-paid');
+
+    if (elAll) elAll.textContent = countAll;
+    if (elDue) elDue.textContent = countDue;
+    if (elAdvance) elAdvance.textContent = countAdvance;
+    if (elPaid) elPaid.textContent = countPaid;
+
+    // Filter by customer status pill
+    let filtered = rows;
+    if (this.customerStatusFilter === 'due') {
+      filtered = filtered.filter((c) => c.outstanding > 0);
+    } else if (this.customerStatusFilter === 'advance') {
+      filtered = filtered.filter((c) => (c.creditBalance || 0) > 0);
+    } else if (this.customerStatusFilter === 'paid') {
+      filtered = filtered.filter((c) => c.outstanding <= 0 && (!c.creditBalance || c.creditBalance <= 0));
+    }
+
+    // Filter by search query
+    if (query) {
+      filtered = filtered.filter((c) => (
+        (c.name || '').toLowerCase().includes(query)
+        || (c.address || '').toLowerCase().includes(query)
+        || (c.phone || '').toLowerCase().includes(query)
+      ));
+    }
+
+    // Sort customers
+    const sort = this.customerSortBy || 'recent';
+    if (sort === 'due_desc') {
+      return [...filtered].sort((a, b) => (b.outstanding || 0) - (a.outstanding || 0) || (a.name || '').localeCompare(b.name || ''));
+    }
+    if (sort === 'advance_desc') {
+      return [...filtered].sort((a, b) => (b.creditBalance || 0) - (a.creditBalance || 0) || (a.name || '').localeCompare(b.name || ''));
+    }
+    if (sort === 'name_asc') {
+      return [...filtered].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    }
+
+    return this.sortCustomersByCreatedAt(filtered);
   }
 
   openEditModal(customerId) {
@@ -1140,9 +1187,24 @@ class CustomersPage {
     const invoicesTotalEl = document.getElementById('profile-stat-invoices-total');
     const quickActionsEl = document.getElementById('profile-quick-actions');
     const collectDueBtn = document.getElementById('profile-btn-collect-due');
+    const statusBadge = document.getElementById('profile-status-badge');
 
     if (paidEl) paidEl.textContent = `LKR ${totalPaid.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     if (paidCountEl) paidCountEl.textContent = `${records.length} payment${records.length === 1 ? '' : 's'}`;
+
+    const hasAdvance = Boolean(customer.creditBalance && customer.creditBalance > 0);
+    if (statusBadge) {
+      if (totalOutstanding > 0) {
+        statusBadge.className = 'profile-status-badge status-due';
+        statusBadge.textContent = `Due: LKR ${totalOutstanding.toLocaleString()}`;
+      } else if (hasAdvance) {
+        statusBadge.className = 'profile-status-badge status-advance';
+        statusBadge.textContent = `To Pay (Advance): LKR ${customer.creditBalance.toLocaleString()}`;
+      } else {
+        statusBadge.className = 'profile-status-badge status-paid';
+        statusBadge.textContent = 'Paid (Settled)';
+      }
+    }
 
     if (dueEl) {
       if (totalOutstanding > 0) {
@@ -1151,6 +1213,13 @@ class CustomersPage {
         if (dueCardEl) {
           dueCardEl.classList.remove('settled');
           dueCardEl.classList.add('profile-stat-due');
+        }
+      } else if (hasAdvance) {
+        dueEl.textContent = `+ LKR ${customer.creditBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        if (dueStatusEl) dueStatusEl.textContent = 'Customer Advance Credit';
+        if (dueCardEl) {
+          dueCardEl.classList.add('settled');
+          dueCardEl.classList.remove('profile-stat-due');
         }
       } else {
         dueEl.textContent = 'Settled ✓';
@@ -1165,18 +1234,57 @@ class CustomersPage {
     if (invoicesCountEl) invoicesCountEl.textContent = String(activeBills.length);
     if (invoicesTotalEl) invoicesTotalEl.textContent = `Total billed: LKR ${billsTotalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-    if (quickActionsEl && collectDueBtn) {
+    const tabCountPayments = document.getElementById('profile-tab-count-payments');
+    const tabCountInvoices = document.getElementById('profile-tab-count-invoices');
+    if (tabCountPayments) tabCountPayments.textContent = records.length;
+    if (tabCountInvoices) tabCountInvoices.textContent = activeBills.length;
+    this.currentProfileBills = activeBills;
+
+    const refundAdvanceBtn = document.getElementById('profile-btn-refund-advance');
+    const printDueBtn = document.getElementById('profile-btn-print-due');
+    if (quickActionsEl) {
       if (totalOutstanding > 0) {
         quickActionsEl.classList.remove('hidden');
-        collectDueBtn.onclick = () => {
-          this.closeProfileModal();
-          app.navigate('collection');
-          const searchInput = document.getElementById('collection-search');
-          if (searchInput) {
-            searchInput.value = customer.name || '';
-            window.collectionPage?.render();
-          }
-        };
+        if (collectDueBtn) {
+          collectDueBtn.classList.remove('hidden');
+          collectDueBtn.onclick = () => {
+            this.closeProfileModal();
+            app.navigate('collection');
+            const searchInput = document.getElementById('collection-search');
+            if (searchInput) {
+              searchInput.value = customer.name || '';
+              window.collectionPage?.render();
+            }
+          };
+        }
+        if (printDueBtn) {
+          printDueBtn.classList.remove('hidden');
+          printDueBtn.onclick = () => {
+            this.printCustomerDueReceipt(customer, activeBills);
+          };
+        }
+        if (refundAdvanceBtn) refundAdvanceBtn.classList.add('hidden');
+      } else if (hasAdvance) {
+        quickActionsEl.classList.remove('hidden');
+        if (collectDueBtn) collectDueBtn.classList.add('hidden');
+        if (printDueBtn) printDueBtn.classList.add('hidden');
+        if (refundAdvanceBtn) {
+          refundAdvanceBtn.classList.remove('hidden');
+          refundAdvanceBtn.textContent = `Refund Advance (LKR ${customer.creditBalance.toLocaleString()})`;
+          refundAdvanceBtn.onclick = async () => {
+            if (!confirm(`Refund customer advance of LKR ${customer.creditBalance.toLocaleString()} to ${customer.name} in cash?`)) return;
+            await window.app.withLoading(async () => {
+              await window.db.refundCustomerCredit(customer.id);
+              this.customers = await window.db.getCustomers();
+              this.renderList(this.getFilteredCustomers());
+              await this.openProfileModal(customer.id);
+              if (window.billing) {
+                await window.billing.loadCustomerDirectory();
+                await window.billing.loadOutstandingDirectory();
+              }
+            }, 'Processing refund...', 'Refunding advance');
+          };
+        }
       } else {
         quickActionsEl.classList.add('hidden');
       }
@@ -1190,6 +1298,12 @@ class CustomersPage {
       btn.classList.toggle('active', btn.getAttribute('data-method-filter') === 'all');
     });
 
+    document.querySelectorAll('.profile-inv-tab-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-inv-filter') === 'all');
+    });
+
+    this.profileInvoiceFilter = 'all';
+    this.switchProfileView('payments');
     this.renderProfilePaymentRows(records);
 
     // Open modal
@@ -1198,6 +1312,145 @@ class CustomersPage {
 
   closeProfileModal() {
     window.app?.closeModal('customer-profile-modal');
+  }
+
+  switchProfileView(view) {
+    const btnPayments = document.getElementById('btn-profile-view-payments');
+    const btnInvoices = document.getElementById('btn-profile-view-invoices');
+    const secPayments = document.getElementById('profile-payments-section');
+    const secInvoices = document.getElementById('profile-invoices-section');
+
+    if (view === 'invoices') {
+      btnPayments?.classList.remove('active');
+      btnInvoices?.classList.add('active');
+      secPayments?.classList.add('hidden');
+      secInvoices?.classList.remove('hidden');
+      this.filterProfileInvoices();
+    } else {
+      btnInvoices?.classList.remove('active');
+      btnPayments?.classList.add('active');
+      secInvoices?.classList.add('hidden');
+      secPayments?.classList.remove('hidden');
+      this.filterProfilePayments();
+    }
+  }
+
+  renderProfileInvoiceRows(bills) {
+    const tbody = document.getElementById('profile-invoices-tbody');
+    const emptyState = document.getElementById('profile-invoices-empty');
+    const badge = document.getElementById('profile-invoices-badge');
+    if (badge) badge.textContent = `${bills.length} Invoice${bills.length === 1 ? '' : 's'}`;
+    if (!tbody) return;
+
+    if (!bills.length) {
+      tbody.innerHTML = '';
+      if (emptyState) emptyState.classList.remove('hidden');
+      return;
+    }
+    if (emptyState) emptyState.classList.add('hidden');
+
+    tbody.innerHTML = bills.map((b) => {
+      const d = new Date(b.timestamp || Date.now());
+      const dateStr = d.toLocaleDateString(undefined, { day: '2-digit', month: 'short', year: 'numeric' });
+      const total = Money.round(b.total || 0);
+      const received = Money.round(b.receivedAmount || 0);
+      const bal = typeof b.balanceAmount === 'number' ? Money.clampZero(b.balanceAmount) : Money.clampZero(Money.subtract(total, received));
+      const isDue = Money.isPositive(bal);
+      const statusHtml = isDue
+        ? `<span class="customers-due" style="font-weight: 700;">Due LKR ${bal.toLocaleString()}</span>`
+        : `<span class="customers-paid" style="font-weight: 700;">Paid &#10003;</span>`;
+
+      const itemsSummary = (b.items || []).map((i) => `${i.name || 'Item'} (x${i.quantity || 1})`).join(', ') || '-';
+
+      return `
+        <tr>
+          <td>
+            <div class="rec-ref-pill">Bill #${this.escapeHtml(b.billNumber || b.id)}</div>
+            <div class="rec-date-sub" style="margin-top: 3px;">${this.escapeHtml(dateStr)}</div>
+          </td>
+          <td>
+            <div style="font-size: 0.78rem; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${this.escapeHtml(itemsSummary)}">${this.escapeHtml(itemsSummary)}</div>
+          </td>
+          <td>
+            <div style="font-weight: 600;">LKR ${total.toLocaleString()}</div>
+            <div class="rec-date-sub">Paid: LKR ${received.toLocaleString()}</div>
+          </td>
+          <td style="text-align: right;">
+            ${statusHtml}
+          </td>
+          <td style="text-align: center;">
+            <button type="button" class="btn-profile-tool" onclick="customersPage.printBillReceipt('${b.id}')" title="Print Receipt" style="padding: 5px 8px; font-size: 0.78rem; display: inline-flex; align-items: center; justify-content: center; border-radius: 6px; cursor: pointer;">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V2h12v7M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+            </button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  printBillReceipt(billId) {
+    if (!this.currentProfileBills || !window.share) return;
+    const bill = this.currentProfileBills.find((b) => String(b.id) === String(billId));
+    if (!bill) return;
+    window.share.currentBill = bill;
+    window.share.printReceipt();
+  }
+
+  printCustomerDueReceipt(customer, bills = []) {
+    if (!customer || !window.share) return;
+    const activeDueBills = (bills || []).filter((b) => {
+      const bal = typeof b.balanceAmount === 'number' ? b.balanceAmount : Money.subtract(b.total || 0, b.receivedAmount || 0);
+      return Money.isPositive(bal);
+    });
+    activeDueBills.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    const targetBill = activeDueBills[0] || (bills && bills[0]);
+
+    if (targetBill) {
+      window.share.currentBill = targetBill;
+      window.share.printReceipt();
+      return;
+    }
+
+    const openingBal = Money.round(customer.openingBalance || 0);
+    const mockBill = {
+      id: Date.now(),
+      billNumber: `DUE-${customer.id}`,
+      customerName: customer.name,
+      customerPhone: customer.phone,
+      customerAddress: customer.address,
+      date: customer.createdAt ? new Date(customer.createdAt).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10),
+      timestamp: customer.createdAt ? new Date(customer.createdAt).getTime() : Date.now(),
+      items: [{ name: 'Outstanding Opening Balance', qty: 1, price: openingBal, unit: '' }],
+      itemsTotal: openingBal,
+      total: openingBal,
+      customerOpeningBalance: openingBal,
+      receivedAmount: 0,
+      balanceAmount: openingBal,
+      billStatus: 'active',
+      paymentStatus: 'due'
+    };
+    window.share.currentBill = mockBill;
+    window.share.printReceipt();
+  }
+
+  filterProfileInvoices() {
+    if (!Array.isArray(this.currentProfileBills)) return;
+    const filter = this.profileInvoiceFilter || 'all';
+    let filtered = this.currentProfileBills;
+
+    if (filter === 'due') {
+      filtered = filtered.filter((b) => {
+        const bal = typeof b.balanceAmount === 'number' ? b.balanceAmount : Money.subtract(b.total || 0, b.receivedAmount || 0);
+        return Money.isPositive(bal);
+      });
+    } else if (filter === 'paid') {
+      filtered = filtered.filter((b) => {
+        const bal = typeof b.balanceAmount === 'number' ? b.balanceAmount : Money.subtract(b.total || 0, b.receivedAmount || 0);
+        return !Money.isPositive(bal);
+      });
+    }
+
+    this.renderProfileInvoiceRows(filtered);
   }
 
   renderProfilePaymentRows(records) {
@@ -1244,7 +1497,7 @@ class CustomersPage {
             <div style="margin-top: 3px;"><span class="rec-type-badge ${r.typeClass}">${this.escapeHtml(r.type)}</span></div>
           </td>
           <td>
-            <span class="rec-method-badge">${this.escapeHtml(r.method)}</span>
+            <span class="rec-method-badge">${this.escapeHtml(String(r.method || '').toLowerCase() === 'card' ? 'PMT' : r.method)}</span>
             ${methodDetail}
           </td>
           <td style="text-align: right;">
@@ -1299,21 +1552,21 @@ class CustomersPage {
     }
 
     const rows = customers.map((c) => {
-      const phone = c.phone || '-';
+      const address = c.address || '-';
       const addedAt = this.formatCustomerAddedAt(c);
-      const locationButton = this.hasLocation(c)
-        ? `<button class="customers-map-btn" data-map-customer-id="${c.id}">Map</button>`
-        : '<button class="customers-map-btn" disabled>No Pin</button>';
-      const outstanding = c.outstanding > 0
-        ? `<span class="customers-due">LKR ${c.outstanding.toLocaleString()}</span>`
-        : '<span class="customers-paid">Paid</span>';
+      const hasAdvance = Boolean(c.creditBalance && c.creditBalance > 0);
+      let outstanding = '<span class="customers-paid">Paid</span>';
+      if (c.outstanding > 0) {
+        outstanding = `<span class="customers-due">LKR ${c.outstanding.toLocaleString()}</span>`;
+      } else if (hasAdvance) {
+        outstanding = `<span class="customers-advance" style="color: #059669; font-weight: 600;">Advance LKR ${c.creditBalance.toLocaleString()}</span>`;
+      }
 
       return `
         <tr>
           <td class="customers-name-cell"><button class="customers-name-btn" data-profile-customer-id="${c.id}" title="View Profile & Payments">${this.escapeHtml(c.name || '-')}</button></td>
-          <td class="customers-phone-cell">${this.escapeHtml(phone)}</td>
+          <td class="customers-address-cell">${this.escapeHtml(address)}</td>
           <td class="customers-added-cell">${this.escapeHtml(addedAt)}</td>
-          <td class="customers-location-cell">${locationButton}</td>
           <td class="customers-outstanding-cell">${outstanding}</td>
           <td class="customers-action-cell">
             <button class="customers-profile-btn" data-profile-customer-id="${c.id}" title="View Profile & Payments" aria-label="View Profile & Payments">${this.getProfileIcon()}</button>
@@ -1330,9 +1583,8 @@ class CustomersPage {
           <thead>
             <tr>
               <th>Customer</th>
-              <th>Phone</th>
+              <th>Address</th>
               <th>Added</th>
-              <th>Map</th>
               <th>Outstanding</th>
               <th></th>
             </tr>
@@ -1456,6 +1708,42 @@ class CustomersPage {
         btn.classList.add('active');
         this.profileActiveFilter = btn.getAttribute('data-method-filter') || 'all';
         this.filterProfilePayments();
+      });
+    });
+
+    // Customer Directory status filter pills (All, Due, Advance, Paid)
+    document.querySelectorAll('.cust-filter-pill').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.cust-filter-pill').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        this.customerStatusFilter = btn.getAttribute('data-cust-filter') || 'all';
+        this.renderList(this.getFilteredCustomers());
+      });
+    });
+
+    // Customer Directory sort select
+    const sortSelect = document.getElementById('customers-sort-select');
+    sortSelect?.addEventListener('change', () => {
+      this.customerSortBy = sortSelect.value || 'recent';
+      this.renderList(this.getFilteredCustomers());
+    });
+
+    // Profile modal view switch (Payments vs Invoices)
+    document.getElementById('btn-profile-view-payments')?.addEventListener('click', () => {
+      this.switchProfileView('payments');
+    });
+
+    document.getElementById('btn-profile-view-invoices')?.addEventListener('click', () => {
+      this.switchProfileView('invoices');
+    });
+
+    // Profile modal invoices filter pills (all / due / paid)
+    document.querySelectorAll('.profile-inv-tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.profile-inv-tab-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        this.profileInvoiceFilter = btn.getAttribute('data-inv-filter') || 'all';
+        this.filterProfileInvoices();
       });
     });
 

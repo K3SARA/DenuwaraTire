@@ -11,6 +11,8 @@ class Billing {
     this.payments = [];
     this.splitPaymentsEnabled = false;
     this.currentChequeImage = '';
+    this.currentStep = 1;
+    this._draggedIndex = null;
   }
 
   async init() {
@@ -19,12 +21,35 @@ class Billing {
     await this.loadOutstandingDirectory();
     this.setupCustomerAutocomplete();
 
-    document.getElementById('btn-add-item').addEventListener('click', () => this.addItem());
-    document.getElementById('btn-generate-bill').addEventListener('click', () => this.generateBill());
+    document.getElementById('btn-add-item')?.addEventListener('click', () => this.addItem());
+    document.getElementById('btn-generate-bill')?.addEventListener('click', () => this.generateBill());
     document.getElementById('btn-cancel-edit')?.addEventListener('click', () => this.cancelEditMode());
 
-    document.getElementById('received-amount').addEventListener('input', () => this.updatePaymentSummary());
-    document.getElementById('payment-method').addEventListener('change', () => this.toggleChequeDetails());
+    // 3-step navigation bindings
+    document.getElementById('btn-step1-next')?.addEventListener('click', () => this.goToStep(2));
+    document.getElementById('btn-step2-prev')?.addEventListener('click', () => this.goToStep(1));
+    document.getElementById('btn-step2-next')?.addEventListener('click', () => this.goToStep(3));
+    document.getElementById('btn-step3-prev')?.addEventListener('click', () => this.goToStep(2));
+
+    document.getElementById('btn-step2-edit-customer')?.addEventListener('click', () => this.goToStep(1));
+    document.getElementById('btn-step3-edit-customer')?.addEventListener('click', () => this.goToStep(1));
+    document.getElementById('btn-step3-edit-items')?.addEventListener('click', () => this.goToStep(2));
+
+    document.getElementById('btn-quick-walkin')?.addEventListener('click', () => {
+      const nameInput = document.getElementById('customer-name');
+      if (nameInput) nameInput.value = 'Walk-in Customer';
+      this.renderOutstandingHint('Walk-in Customer');
+    });
+
+    document.querySelectorAll('.billing-step-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const s = Number(btn.getAttribute('data-step'));
+        if (s) this.goToStep(s);
+      });
+    });
+
+    document.getElementById('received-amount')?.addEventListener('input', () => this.updatePaymentSummary());
+    document.getElementById('payment-method')?.addEventListener('change', () => this.toggleChequeDetails());
     document.getElementById('btn-add-payment-method')?.addEventListener('click', () => this.addAnotherPaymentMethod());
     document.getElementById('btn-clear-split-payments')?.addEventListener('click', () => this.disableSplitPayments());
     document.getElementById('cheque-amount')?.addEventListener('input', () => this.syncChequeAmountToReceived());
@@ -52,6 +77,7 @@ class Billing {
 
     this.addItem();
     this.toggleChequeDetails();
+    this.renderCurrentStep();
 
     window.addEventListener('beforeunload', (e) => {
       if (this._hasUnsavedWork()) {
@@ -211,6 +237,15 @@ class Billing {
       .replaceAll('>', '&gt;');
   }
 
+  escapeHtml(value) {
+    return String(value || '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+  }
+
   getUnitOptions(selectedUnit = 'pcs') {
     const units = [
       { value: 'pcs', label: 'Pcs' },
@@ -246,6 +281,7 @@ class Billing {
     this.customers = customers || [];
     const map = new Map();
     const opMap = new Map();
+    const creditMap = new Map();
 
     (customers || []).forEach((customer) => {
       const key = this.normalizeCustomerName(customer.name);
@@ -254,6 +290,10 @@ class Billing {
       if (Money.isPositive(op)) {
         opMap.set(key, op);
         map.set(key, op);
+      }
+      const cred = Money.clampZero(customer.creditBalance || 0);
+      if (Money.isPositive(cred)) {
+        creditMap.set(key, cred);
       }
     });
 
@@ -275,16 +315,22 @@ class Billing {
 
     this.customerOutstandingMap = map;
     this.customerOpeningMap = opMap;
+    this.customerCreditMap = creditMap;
   }
 
   renderOutstandingHint(customerName) {
     const hint = document.getElementById('customer-outstanding');
-    if (!hint) return;
+    const advancePill = document.getElementById('customer-advance-pill');
+    const advanceText = document.getElementById('customer-advance-text');
+    const useAdvanceBtn = document.getElementById('btn-use-customer-advance');
 
     const key = this.normalizeCustomerName(customerName);
     if (!key) {
-      hint.style.display = 'none';
-      hint.textContent = '';
+      if (hint) {
+        hint.style.display = 'none';
+        hint.textContent = '';
+      }
+      if (advancePill) advancePill.style.display = 'none';
       return;
     }
 
@@ -295,19 +341,58 @@ class Billing {
     const effectiveOpening = inputOpening !== null ? inputOpening : existingOpening;
 
     const totalFromMap = this.customerOutstandingMap?.get(key) || 0;
-    const billDues = Money.clampZero(Money.subtract(totalFromMap, existingOpening));
+    let netPriorMap = totalFromMap;
+    if (this.editBillId && this.editOriginalBill) {
+      const isSameCustomer = this.normalizeCustomerName(this.editOriginalBill.customerName) === key;
+      if (isSameCustomer) {
+        const origTotal = Money.round(this.editOriginalBill.total || 0);
+        const origRec = Money.round(this.editOriginalBill.receivedAmount || 0);
+        const origBal = typeof this.editOriginalBill.balanceAmount === 'number'
+          ? Money.clampZero(this.editOriginalBill.balanceAmount)
+          : Money.clampZero(Money.subtract(origTotal, origRec));
+        netPriorMap = Money.clampZero(Money.subtract(totalFromMap, origBal));
+      }
+    }
+    const billDues = Money.clampZero(Money.subtract(netPriorMap, existingOpening));
     const previousOutstanding = Money.add(billDues, effectiveOpening);
 
     const currentTotal = Money.round(this.currentTotal);
     const received = this.isSplitPaymentActive() ? this.getSplitReceivedAmount() : Money.clampZero(document.getElementById('received-amount')?.value || '0');
     const outstanding = Money.clampZero(Money.subtract(Money.add(previousOutstanding, currentTotal), received));
+    const customerCredit = (this.customerCreditMap && this.customerCreditMap.get(key)) || 0;
 
     if (Money.isPositive(outstanding)) {
-      hint.textContent = `Outstanding: LKR ${outstanding.toLocaleString()}`;
-      hint.style.display = 'block';
+      if (hint) {
+        hint.textContent = `Outstanding: LKR ${outstanding.toLocaleString()}`;
+        hint.style.display = 'block';
+      }
+      if (advancePill) advancePill.style.display = 'none';
     } else {
-      hint.style.display = 'none';
-      hint.textContent = '';
+      if (hint) {
+        hint.style.display = 'none';
+        hint.textContent = '';
+      }
+      if (advancePill && customerCredit > 0) {
+        advancePill.style.display = 'flex';
+        if (advanceText) advanceText.textContent = `LKR ${customerCredit.toLocaleString()}`;
+        if (useAdvanceBtn) {
+          useAdvanceBtn.onclick = () => {
+            const billTotal = Money.round(this.currentTotal);
+            const applyAmt = Math.min(customerCredit, billTotal > 0 ? billTotal : customerCredit);
+            const receivedInput = document.getElementById('received-amount');
+            if (receivedInput) {
+              receivedInput.value = applyAmt ? applyAmt.toFixed(2) : '';
+            }
+            const paymentMethodSelect = document.getElementById('payment-method');
+            if (paymentMethodSelect) {
+              paymentMethodSelect.value = 'advance';
+            }
+            this.updatePaymentSummary();
+          };
+        }
+      } else if (advancePill) {
+        advancePill.style.display = 'none';
+      }
     }
   }
 
@@ -420,7 +505,8 @@ class Billing {
       qty: 1,
       unit: 'pcs',
       price: '',
-      costPrice: 0
+      costPrice: 0,
+      collapsed: false
     });
     this.renderItems();
   }
@@ -529,9 +615,29 @@ class Billing {
         item.price = String(Number(matchedProduct.billingPrice) || 0);
         item.costPrice = Number(matchedProduct.invoicePrice) || 0;
       }
+
+      const titleEl = document.getElementById(`item-title-${id}`);
+      if (titleEl) {
+        const index = this.items.findIndex((i) => i.id === id);
+        const num = index !== -1 ? index + 1 : 1;
+        const displayName = value ? value.trim() : '';
+        titleEl.textContent = `Item #${num}${displayName ? ` - ${displayName}` : ''}`;
+      }
     } else {
       item[field] = value;
     }
+
+    const subtotalEl = document.getElementById(`item-subtotal-val-${id}`);
+    const summaryEl = document.getElementById(`item-summary-${id}`);
+    const lineTotal = Money.multiply(item.price, item.qty);
+
+    if (subtotalEl) {
+      subtotalEl.textContent = 'LKR ' + this.formatAmount(lineTotal);
+    }
+    if (summaryEl) {
+      summaryEl.textContent = `${item.qty} ${item.unit || 'pcs'} \u2022 LKR ${this.formatAmount(lineTotal)}`;
+    }
+
     this.updateTotals();
     this.renderAllProductStockHints();
   }
@@ -607,41 +713,307 @@ class Billing {
     else this.hideProductSuggestions(itemId);
   }
 
+  goToStep(step) {
+    let nextStep = Number(step);
+    if (!nextStep || nextStep < 1) nextStep = 1;
+    if (nextStep > 3) nextStep = 3;
+
+    // Moving from Step 1 forward:
+    if (this.currentStep === 1 && nextStep > 1) {
+      const nameInput = document.getElementById('customer-name');
+      if (nameInput && !nameInput.value.trim()) {
+        nameInput.value = 'Walk-in Customer';
+      }
+    }
+
+    // Moving from Step 2 to Step 3:
+    if (this.currentStep === 2 && nextStep === 3) {
+      const hasAnyItem = this.items.some((it) => (it.name && it.name.trim()) || (Number(it.price) > 0));
+      if (!hasAnyItem) {
+        alert('Please add at least one product with name or price before proceeding to payment.');
+        return;
+      }
+    }
+
+    this.currentStep = nextStep;
+    this.renderCurrentStep();
+  }
+
+  renderCurrentStep() {
+    const step1 = document.getElementById('billing-step-1');
+    const step2 = document.getElementById('billing-step-2');
+    const step3 = document.getElementById('billing-step-3');
+
+    if (step1) step1.style.display = this.currentStep === 1 ? 'block' : 'none';
+    if (step2) step2.style.display = this.currentStep === 2 ? 'block' : 'none';
+    if (step3) step3.style.display = this.currentStep === 3 ? 'block' : 'none';
+
+    // Update stepper header buttons
+    document.querySelectorAll('.billing-step-btn').forEach((btn) => {
+      const s = Number(btn.getAttribute('data-step'));
+      btn.classList.toggle('active', s === this.currentStep);
+      btn.classList.toggle('completed', s < this.currentStep);
+    });
+
+    // Update Step 2 customer banner
+    const custName = (document.getElementById('customer-name')?.value || '').trim() || 'Walk-in Customer';
+    const step2Cust = document.getElementById('step2-customer-name');
+    if (step2Cust) step2Cust.textContent = custName;
+
+    // Update Step 3 recap
+    const phone = (document.getElementById('customer-phone')?.value || '').trim();
+    const recapCust = document.getElementById('step3-recap-customer');
+    const recapPhone = document.getElementById('step3-recap-phone');
+    const recapCount = document.getElementById('step3-recap-item-count');
+    const recapTotal = document.getElementById('step3-recap-total');
+
+    if (recapCust) recapCust.textContent = custName;
+    if (recapPhone) {
+      recapPhone.textContent = phone ? `Phone: ${phone}` : '';
+      recapPhone.style.display = phone ? 'block' : 'none';
+    }
+    const validItems = this.items.filter((it) => (it.name && it.name.trim()) || (Number(it.price) > 0));
+    if (recapCount) recapCount.textContent = `${validItems.length} product${validItems.length === 1 ? '' : 's'}`;
+    if (recapTotal) recapTotal.textContent = 'LKR ' + this.formatAmount(this.currentTotal);
+
+    // Scroll to top of billing container smoothly on step change
+    const scrollContainer = document.querySelector('#billing-page > div');
+    if (scrollContainer) scrollContainer.scrollTop = 0;
+  }
+
+  moveItem(index, direction) {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= this.items.length) return;
+    const [moved] = this.items.splice(index, 1);
+    this.items.splice(targetIndex, 0, moved);
+    this.renderItems();
+  }
+
+  reorderItem(fromIndex, toIndex) {
+    if (fromIndex < 0 || fromIndex >= this.items.length || toIndex < 0 || toIndex >= this.items.length) return;
+    const [moved] = this.items.splice(fromIndex, 1);
+    this.items.splice(toIndex, 0, moved);
+    this.renderItems();
+  }
+
+  setupDragAndDrop(cardEl, index) {
+    const handle = cardEl.querySelector('.item-drag-handle');
+    if (!handle) return;
+
+    // Desktop HTML5 Drag
+    cardEl.setAttribute('draggable', 'true');
+
+    cardEl.addEventListener('dragstart', (e) => {
+      this._draggedIndex = index;
+      cardEl.classList.add('item-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(index));
+      }
+    });
+
+    cardEl.addEventListener('dragend', () => {
+      cardEl.classList.remove('item-dragging');
+      document.querySelectorAll('.bill-item').forEach((el) => {
+        el.classList.remove('item-drag-over');
+      });
+    });
+
+    cardEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      cardEl.classList.add('item-drag-over');
+    });
+
+    cardEl.addEventListener('dragleave', () => {
+      cardEl.classList.remove('item-drag-over');
+    });
+
+    cardEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      cardEl.classList.remove('item-drag-over');
+      const fromIndex = this._draggedIndex;
+      const toIndex = index;
+      if (fromIndex !== undefined && fromIndex !== null && fromIndex !== toIndex) {
+        this.reorderItem(fromIndex, toIndex);
+      }
+    });
+
+    // Mobile / Touch Drag
+    let initialCards = [];
+    handle.addEventListener('touchstart', () => {
+      this._draggedIndex = index;
+      cardEl.classList.add('item-dragging');
+      if (navigator.vibrate) {
+        try { navigator.vibrate(20); } catch (_) {}
+      }
+      initialCards = Array.from(document.querySelectorAll('.bill-item'));
+    }, { passive: true });
+
+    handle.addEventListener('touchmove', (e) => {
+      const touch = e.touches[0];
+      const targetElement = document.elementFromPoint(touch.clientX, touch.clientY);
+      const targetCard = targetElement ? targetElement.closest('.bill-item') : null;
+
+      initialCards.forEach((c) => c.classList.remove('item-drag-over'));
+      if (targetCard && targetCard !== cardEl) {
+        targetCard.classList.add('item-drag-over');
+      }
+      e.preventDefault();
+    }, { passive: false });
+
+    handle.addEventListener('touchend', (e) => {
+      cardEl.classList.remove('item-dragging');
+      const touch = e.changedTouches[0];
+      const targetElement = document.elementFromPoint(touch.clientX, touch.clientY);
+      const targetCard = targetElement ? targetElement.closest('.bill-item') : null;
+
+      initialCards.forEach((c) => c.classList.remove('item-drag-over'));
+      if (targetCard && targetCard !== cardEl) {
+        const toIndex = initialCards.indexOf(targetCard);
+        if (toIndex !== -1 && toIndex !== index) {
+          if (navigator.vibrate) {
+            try { navigator.vibrate(25); } catch (_) {}
+          }
+          this.reorderItem(index, toIndex);
+        }
+      }
+    }, { passive: true });
+  }
+
+  toggleItemCollapse(id, event) {
+    if (event && event.target && event.target.closest('.item-drag-handle, .item-header-actions')) {
+      return;
+    }
+    const item = this.items.find((i) => i.id === id);
+    if (!item) return;
+    item.collapsed = !item.collapsed;
+
+    const card = document.querySelector(`.bill-item[data-item-id="${id}"]`);
+    if (card) {
+      card.classList.toggle('is-collapsed', item.collapsed);
+      const body = card.querySelector('.item-body');
+      const toggleBtn = card.querySelector('.btn-item-toggle');
+      const summaryEl = card.querySelector('.item-collapsed-summary');
+      if (body) body.style.display = item.collapsed ? 'none' : '';
+      if (toggleBtn) {
+        toggleBtn.innerHTML = item.collapsed ? '&#x25BE;' : '&#x25B4;';
+        toggleBtn.title = item.collapsed ? 'Expand details' : 'Minimize details';
+        toggleBtn.setAttribute('aria-label', item.collapsed ? 'Expand details' : 'Minimize details');
+      }
+      if (summaryEl) {
+        summaryEl.style.display = item.collapsed ? 'block' : 'none';
+        const lineTotal = Money.multiply(item.price, item.qty);
+        summaryEl.textContent = `${item.qty} ${item.unit || 'pcs'} \u2022 LKR ${this.formatAmount(lineTotal)}`;
+      }
+    }
+    const toggleAllBtn = document.getElementById('btn-toggle-all-items');
+    if (toggleAllBtn) {
+      toggleAllBtn.textContent = this.areAllItemsCollapsed() ? 'Expand All' : 'Minimize All';
+    }
+  }
+
+  areAllItemsCollapsed() {
+    return this.items.length > 0 && this.items.every((it) => it.collapsed);
+  }
+
+  toggleAllItemsCollapse() {
+    const shouldCollapse = !this.areAllItemsCollapsed();
+    this.items.forEach((it) => { it.collapsed = shouldCollapse; });
+    this.renderItems();
+  }
+
   renderItems() {
     const container = document.getElementById('bill-items-container');
+    if (!container) return;
     container.innerHTML = '';
 
-    this.items.forEach((item) => {
+    if (this.items.length > 1) {
+      const topBar = document.createElement('div');
+      topBar.className = 'items-list-header';
+      topBar.style.cssText = 'display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; padding:0 2px;';
+      topBar.innerHTML = `
+        <span style="font-size:0.8rem; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.5px;">Products (${this.items.length})</span>
+        <button type="button" id="btn-toggle-all-items" class="btn-step-edit-link" onclick="billing.toggleAllItemsCollapse()" style="text-decoration:none; font-size:0.75rem; background:rgba(0,0,0,0.05); padding:3px 10px; border-radius:8px; border:1px solid rgba(0,0,0,0.08);">
+          ${this.areAllItemsCollapsed() ? 'Expand All' : 'Minimize All'}
+        </button>
+      `;
+      container.appendChild(topBar);
+    }
+
+    this.items.forEach((item, index) => {
       const el = document.createElement('div');
-      el.className = 'card bill-item';
+      const isCollapsed = Boolean(item.collapsed);
+      el.className = `card bill-item ${isCollapsed ? 'is-collapsed' : ''}`;
+      el.setAttribute('data-item-id', item.id);
+      el.setAttribute('data-index', String(index));
+
+      const lineTotal = Money.multiply(item.price, item.qty);
+      const displayName = item.name ? item.name.trim() : '';
+      const titleText = `Item #${index + 1}${displayName ? ` - ${displayName}` : ''}`;
+
       el.innerHTML = `
-        <div class="item-name-row">
-          <div class="product-input-wrap">
-            <label>Item Name</label>
-            <input type="text" id="product-name-${item.id}" class="input-field product-name-input" placeholder="Product Name" value="${this.escapeAttribute(item.name)}" style="font-size:1.1rem; font-weight:500;">
-            <div id="product-autocomplete-${item.id}" class="customer-dropdown"></div>
-            <div id="product-stock-hint-${item.id}" class="product-stock-hint"></div>
+        <div class="item-header-row" onclick="billing.toggleItemCollapse('${item.id}', event)">
+          <div class="item-header-leading" onclick="event.stopPropagation()">
+            <button type="button" class="btn-item-reorder btn-item-toggle" onclick="billing.toggleItemCollapse('${item.id}')" title="${isCollapsed ? 'Expand details' : 'Minimize details'}" aria-label="${isCollapsed ? 'Expand details' : 'Minimize details'}">
+              ${isCollapsed ? '&#x25BE;' : '&#x25B4;'}
+            </button>
+            <div class="item-drag-handle" title="Drag to reorder" aria-label="Drag to reorder">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" style="opacity: 0.65;">
+                <circle cx="9" cy="5" r="1.5"/><circle cx="15" cy="5" r="1.5"/>
+                <circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/>
+                <circle cx="9" cy="19" r="1.5"/><circle cx="15" cy="19" r="1.5"/>
+              </svg>
+            </div>
           </div>
-          ${this.items.length > 1 ? `<button class="item-remove" onclick="billing.removeItem('${item.id}')">x</button>` : ''}
+          <div class="item-title-wrap">
+            <span class="item-index-badge" id="item-title-${item.id}">
+              ${this.escapeHtml(titleText)}
+            </span>
+            <span class="item-collapsed-summary" id="item-summary-${item.id}" style="${isCollapsed ? '' : 'display: none;'}">
+              ${item.qty} ${item.unit || 'pcs'} &bull; LKR ${this.formatAmount(lineTotal)}
+            </span>
+          </div>
+          <div class="item-header-actions" onclick="event.stopPropagation()">
+            ${index > 0 ? `<button type="button" class="btn-item-reorder" onclick="billing.moveItem(${index}, -1)" title="Move Up">&#x25B2;</button>` : ''}
+            ${index < this.items.length - 1 ? `<button type="button" class="btn-item-reorder" onclick="billing.moveItem(${index}, 1)" title="Move Down">&#x25BC;</button>` : ''}
+            ${this.items.length > 1 ? `<button type="button" class="item-remove" onclick="billing.removeItem('${item.id}')" title="Remove Item">&times;</button>` : ''}
+          </div>
         </div>
-        <div class="item-controls-grid">
-          <div class="item-field-block">
-            <label>Quantity</label>
-            <input type="number" class="input-field" value="${item.qty}" min="0.01" step="0.01" oninput="billing.updateItem('${item.id}', 'qty', this.value)">
+        <div class="item-body" id="item-body-${item.id}" style="${isCollapsed ? 'display: none;' : ''}">
+          <div class="item-name-row">
+            <div class="product-input-wrap">
+              <label>Product Name</label>
+              <input type="text" id="product-name-${item.id}" class="input-field product-name-input" placeholder="Type or select product..." value="${this.escapeAttribute(item.name)}" style="font-size:1.05rem; font-weight:500;">
+              <div id="product-autocomplete-${item.id}" class="customer-dropdown"></div>
+              <div id="product-stock-hint-${item.id}" class="product-stock-hint"></div>
+            </div>
           </div>
-          <div class="item-field-block">
-            <label>Unit</label>
-            <select class="input-field item-unit-select" onchange="billing.updateItem('${item.id}', 'unit', this.value)">
-              ${this.getUnitOptions(item.unit || 'pcs')}
-            </select>
+          <div class="item-controls-grid">
+            <div class="item-field-block">
+              <label>Quantity</label>
+              <input type="number" class="input-field" value="${item.qty}" min="0.01" step="0.01" oninput="billing.updateItem('${item.id}', 'qty', this.value)">
+            </div>
+            <div class="item-field-block">
+              <label>Unit</label>
+              <select class="input-field item-unit-select" onchange="billing.updateItem('${item.id}', 'unit', this.value)">
+                ${this.getUnitOptions(item.unit || 'pcs')}
+              </select>
+            </div>
+            <div class="item-field-block">
+              <label>Rate (Price/Unit)</label>
+              <input type="number" class="input-field" placeholder="0.00" value="${(item.price !== undefined && item.price !== null && item.price !== '' && Number(item.price) !== 0) ? item.price : ''}" step="0.01" oninput="billing.updateItem('${item.id}', 'price', this.value)">
+            </div>
           </div>
-        </div>
-        <div class="item-field-block">
-          <label>Rate (price/unit)</label>
-          <input type="number" class="input-field" placeholder="Price" value="${(item.price !== undefined && item.price !== null && item.price !== '' && Number(item.price) !== 0) ? item.price : ''}" step="0.01" oninput="billing.updateItem('${item.id}', 'price', this.value)">
+          <div class="item-subtotal-row">
+            <span class="item-subtotal-label">Item Total:</span>
+            <span class="item-subtotal-value" id="item-subtotal-val-${item.id}">LKR ${this.formatAmount(lineTotal)}</span>
+          </div>
         </div>
       `;
       container.appendChild(el);
+
+      this.setupDragAndDrop(el, index);
 
       const productInput = document.getElementById(`product-name-${item.id}`);
       if (productInput) {
@@ -666,6 +1038,7 @@ class Billing {
         });
       }
     });
+
     this.updateTotals();
     this.renderAllProductStockHints();
   }
@@ -675,8 +1048,18 @@ class Billing {
     this.items.forEach((item) => {
       total = Money.add(total, Money.multiply(item.price, item.qty));
     });
-    document.getElementById('label-subtotal').innerText = 'LKR ' + this.formatAmount(total);
-    document.getElementById('label-total').innerText = 'LKR ' + this.formatAmount(total);
+    const subtotalLabel = document.getElementById('label-subtotal');
+    const totalLabel = document.getElementById('label-total');
+    const recapTotal = document.getElementById('step3-recap-total');
+    const recapCount = document.getElementById('step3-recap-item-count');
+
+    if (subtotalLabel) subtotalLabel.innerText = 'LKR ' + this.formatAmount(total);
+    if (totalLabel) totalLabel.innerText = 'LKR ' + this.formatAmount(total);
+    if (recapTotal) recapTotal.innerText = 'LKR ' + this.formatAmount(total);
+
+    const validItems = this.items.filter((it) => (it.name && it.name.trim()) || (Number(it.price) > 0));
+    if (recapCount) recapCount.textContent = `${validItems.length} product${validItems.length === 1 ? '' : 's'}`;
+
     this.currentTotal = total;
     this.updatePaymentSummary();
   }
@@ -693,6 +1076,10 @@ class Billing {
 
     const balanceLabel = document.getElementById('label-balance');
     const changeLabel = document.getElementById('label-change');
+    const saveAdvanceRow = document.getElementById('save-advance-row');
+    const excessAdvanceAmount = document.getElementById('excess-advance-amount');
+    const customerName = (document.getElementById('customer-name')?.value || '').trim();
+    const isRegisteredCustomer = customerName && customerName.toLowerCase() !== 'walk-in customer';
 
     if (balanceLabel) {
       balanceLabel.innerText = 'LKR ' + this.formatAmount(balance);
@@ -702,8 +1089,18 @@ class Billing {
       changeLabel.innerText = 'LKR ' + this.formatAmount(change);
       changeLabel.style.display = Money.isPositive(change) ? 'inline' : 'none';
     }
+    if (saveAdvanceRow) {
+      if (Money.isPositive(change) && isRegisteredCustomer) {
+        saveAdvanceRow.style.display = 'block';
+        if (excessAdvanceAmount) excessAdvanceAmount.innerText = 'LKR ' + this.formatAmount(change);
+      } else {
+        saveAdvanceRow.style.display = 'none';
+        const chk = document.getElementById('save-as-advance-check');
+        if (chk && !Money.isPositive(change)) chk.checked = false;
+      }
+    }
 
-    this.renderOutstandingHint(document.getElementById('customer-name')?.value || '');
+    this.renderOutstandingHint(customerName);
   }
 
   toggleChequeDetails() {
@@ -718,10 +1115,12 @@ class Billing {
   methodLabel(method) {
     const labels = {
       cash: 'Cash',
-      card: 'Card',
+      card: 'PMT',
+      pmt: 'PMT',
       bank: 'Bank Transfer',
       cheque: 'Cheque',
-      credit: 'Credit'
+      credit: 'Credit',
+      advance: 'Customer Advance'
     };
     return labels[String(method || '').toLowerCase()] || 'Payment';
   }
@@ -877,7 +1276,7 @@ class Billing {
             <div class="input-group" style="margin-bottom:0;">
               <label>Method ${index + 1}</label>
               <select class="input-field" data-payment-field="method" data-payment-id="${this.escapeAttribute(payment.id)}">
-                ${['cash', 'card', 'bank', 'cheque', 'credit'].map((method) => `<option value="${method}"${payment.method === method ? ' selected' : ''}>${this.methodLabel(method)}</option>`).join('')}
+                ${['cash', 'card', 'bank', 'cheque', 'credit', 'advance'].map((method) => `<option value="${method}"${payment.method === method ? ' selected' : ''}>${this.methodLabel(method)}</option>`).join('')}
               </select>
             </div>
             <div class="input-group" style="margin-bottom:0;">
@@ -1169,8 +1568,8 @@ class Billing {
     if (toAdd.length > 0) await window.db.addBackStock(toAdd);
   }
 
-  setEditMode(bill) {
-    this.editBillId = bill.id;
+  async setEditMode(bill) {
+    this.editBillId = Number(bill.id) || bill.id;
     this.editOriginalBill = bill;
 
     document.getElementById('btn-generate-bill').innerText = 'Update Bill';
@@ -1214,7 +1613,8 @@ class Billing {
       qty: Math.max(0.01, parseFloat(item.qty) || 1),
       unit: item.unit || 'pcs',
       price: Number(item.price) || 0,
-      costPrice: Number(item.costPrice || 0)
+      costPrice: Number(item.costPrice || 0),
+      collapsed: false
     }));
     if (this.items.length === 0) this.addItem();
     else this.renderItems();
@@ -1222,7 +1622,14 @@ class Billing {
     this.toggleChequeDetails();
     this.updatePaymentSummary();
     this.renderOutstandingHint(document.getElementById('customer-name').value || '');
-    window.app.navigate('billing');
+    this.currentStep = 2;
+    this.renderCurrentStep();
+    const navPromise = window.app.navigate('billing');
+    if (navPromise && typeof navPromise.then === 'function') {
+      navPromise.then(() => {
+        this.renderOutstandingHint(document.getElementById('customer-name').value || '');
+      });
+    }
   }
 
   cancelEditMode() {
@@ -1251,8 +1658,12 @@ class Billing {
     this.setChequeImage('');
     this.toggleChequeDetails();
     this.addItem();
+    const saveAdvChk = document.getElementById('save-as-advance-check');
+    if (saveAdvChk) saveAdvChk.checked = false;
     this.renderOutstandingHint('');
     this.updatePaymentSummary();
+    this.currentStep = 1;
+    this.renderCurrentStep();
   }
 
   async generateBill() {
@@ -1329,12 +1740,67 @@ class Billing {
     const customerOpeningBalance = inputOpening !== undefined
       ? inputOpening
       : existingOpening;
-    const previousDue = (customerKey && this.customerOutstandingMap)
-      ? Money.clampZero(this.customerOutstandingMap.get(customerKey) || 0)
-      : 0;
+
+    let previousDue = 0;
+    if (this.editBillId) {
+      const isEditingSameCustomer = Boolean(
+        this.editOriginalBill &&
+        this.normalizeCustomerName(this.editOriginalBill.customerName) === customerKey
+      );
+      if (isEditingSameCustomer) {
+        const allBills = await window.db.getBills();
+        const oldBillId = Number(this.editBillId);
+        const oldTimestamp = this.editOriginalBill.timestamp || 0;
+        let priorSum = customerOpeningBalance || 0;
+
+        (allBills || []).forEach((b) => {
+          if (b.billStatus && b.billStatus !== 'active') return;
+          if (Number(b.id) === oldBillId) return;
+          if (this.normalizeCustomerName(b.customerName) !== customerKey) return;
+
+          const bTimestamp = b.timestamp || 0;
+          const isBefore = (oldTimestamp && bTimestamp)
+            ? bTimestamp < oldTimestamp
+            : Number(b.id) < oldBillId;
+
+          if (isBefore) {
+            const bTotal = Money.round(b.total);
+            const bReceived = Money.round(b.receivedAmount || 0);
+            const bBal = typeof b.balanceAmount === 'number'
+              ? Money.clampZero(b.balanceAmount)
+              : Money.clampZero(Money.subtract(bTotal, bReceived));
+            if (Money.isPositive(bBal)) {
+              priorSum = Money.add(priorSum, bBal);
+            }
+          }
+        });
+        previousDue = priorSum;
+      } else {
+        previousDue = (customerKey && this.customerOutstandingMap)
+          ? Money.clampZero(this.customerOutstandingMap.get(customerKey) || 0)
+          : 0;
+      }
+    } else {
+      const mapOutstanding = (customerKey && this.customerOutstandingMap)
+        ? Money.clampZero(this.customerOutstandingMap.get(customerKey) || 0)
+        : 0;
+      previousDue = Money.isPositive(mapOutstanding) ? mapOutstanding : customerOpeningBalance;
+    }
+
     const balanceAmount = Money.clampZero(Money.subtract(total, receivedAmount));
-    const changeAmount = Money.clampZero(Money.subtract(receivedAmount, total));
+    let changeAmount = Money.clampZero(Money.subtract(receivedAmount, total));
     const paymentStatus = Money.isPositive(balanceAmount) ? 'due' : 'paid';
+
+    const saveAsAdvanceCheck = document.getElementById('save-as-advance-check');
+    const isSaveAsAdvance = Boolean(saveAsAdvanceCheck && saveAsAdvanceCheck.checked && Money.isPositive(changeAmount));
+    const advanceCredited = isSaveAsAdvance ? changeAmount : 0;
+    if (isSaveAsAdvance) {
+      changeAmount = 0;
+    }
+
+    const advanceUsed = payments.reduce((sum, p) => (
+      String(p.method || '').toLowerCase() === 'advance' ? Money.add(sum, Money.clampZero(p.amount || 0)) : sum
+    ), 0);
 
     const nextBill = {
       customerName,
@@ -1354,6 +1820,7 @@ class Billing {
       receivedAmount,
       balanceAmount,
       changeAmount,
+      advanceCredited,
       paymentStatus,
       billStatus: 'active',
       date: new Date().toISOString().slice(0, 10),
@@ -1377,6 +1844,9 @@ class Billing {
       }
 
       nextBill.billNumber = oldBill.billNumber || oldBill.id;
+      nextBill.date = oldBill.date || nextBill.date;
+      nextBill.time = oldBill.time || nextBill.time;
+      nextBill.timestamp = oldBill.timestamp || Date.now();
 
       const oldReceived = Money.round(oldBill.receivedAmount || 0);
       const receivedDiff = Money.subtract(receivedAmount, oldReceived);
@@ -1442,7 +1912,8 @@ class Billing {
     try {
       if (customerName.toLowerCase() !== 'walk-in customer') {
         const openingToSave = inputOpening !== undefined ? customerOpeningBalance : undefined;
-        await window.db.upsertCustomerByName(customerName, customerPhone, customerAddress, openingToSave);
+        const netCreditAdjustment = Money.subtract(advanceCredited, advanceUsed);
+        await window.db.upsertCustomerByName(customerName, customerPhone, customerAddress, openingToSave, netCreditAdjustment);
       }
       await this.loadCustomerDirectory();
       await this.loadOutstandingDirectory();

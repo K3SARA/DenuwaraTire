@@ -1,5 +1,5 @@
 const DB_NAME = 'cashew_billing_db';
-const DB_VERSION = 9;
+const DB_VERSION = 10;
 
 const Money = (() => {
   const toCents = (value) => {
@@ -122,6 +122,15 @@ class Database {
         }
         if (!db.objectStoreNames.contains('settings')) {
           db.createObjectStore('settings', { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains('suppliers')) {
+          db.createObjectStore('suppliers', { keyPath: 'id', autoIncrement: true });
+        }
+        if (!db.objectStoreNames.contains('supplier_purchases')) {
+          db.createObjectStore('supplier_purchases', { keyPath: 'id', autoIncrement: true });
+        }
+        if (!db.objectStoreNames.contains('supplier_payments')) {
+          db.createObjectStore('supplier_payments', { keyPath: 'id', autoIncrement: true });
         }
       };
     });
@@ -447,12 +456,16 @@ class Database {
 
       const now = new Date().getTime();
       const finalMethod = this.normalizeText(method || 'cash') || 'cash';
-      const tx = this.db.transaction(['bills', 'collection_logs', 'audit_logs'], 'readwrite');
+      const tx = this.db.transaction(['bills', 'customers', 'collection_logs', 'audit_logs'], 'readwrite');
       const billsStore = tx.objectStore('bills');
+      const customersStore = tx.objectStore('customers');
       const logsStore = tx.objectStore('collection_logs');
       const auditStore = tx.objectStore('audit_logs');
       let updatedBill = null;
       let abortMessage = 'Failed to collect payment.';
+      let cascadedCount = 0;
+      let openingSettled = 0;
+      let advanceCredited = 0;
 
       const billReq = billsStore.get(numericId);
       billReq.onsuccess = () => {
@@ -471,19 +484,17 @@ class Database {
         const total = Money.round(bill.total);
         const received = Money.round(bill.receivedAmount || 0);
         const balance = Money.clampZero(Money.subtract(total, received));
-        if (Money.isGreaterThan(collectAmount, balance)) {
-          abortMessage = `Amount is greater than due. Maximum collectable is LKR ${balance.toLocaleString()}.`;
-          tx.abort();
-          return;
-        }
 
-        const nextReceived = Money.add(received, collectAmount);
+        const isOverpayment = Money.isGreaterThan(collectAmount, balance);
+        const targetCollect = isOverpayment ? balance : collectAmount;
+        let remainingExcess = isOverpayment ? Money.subtract(collectAmount, balance) : 0;
+
+        const nextReceived = Money.add(received, targetCollect);
         const nextBalance = Money.clampZero(Money.subtract(total, nextReceived));
-        const nextChange = Money.clampZero(Money.subtract(nextReceived, total));
-        const paymentRow = payment || {
+        const paymentRow = payment ? { ...payment, amount: targetCollect } : {
           id: `pay-${now}-${Math.random().toString(36).slice(2, 6)}`,
           method: finalMethod,
-          amount: collectAmount,
+          amount: targetCollect,
           chequeDate: finalMethod === 'cheque' ? chequeDetails.chequeDate || '' : '',
           chequeNumber: finalMethod === 'cheque' ? chequeDetails.chequeNumber || '' : '',
           chequeBank: finalMethod === 'cheque' ? chequeDetails.chequeBank || '' : '',
@@ -497,7 +508,7 @@ class Database {
           ...bill,
           receivedAmount: nextReceived,
           balanceAmount: nextBalance,
-          changeAmount: nextChange,
+          changeAmount: 0,
           payments: nextPayments,
           paymentMethod: nextPayments.length > 1 ? 'multiple' : finalMethod,
           lastCollectionMethod: finalMethod,
@@ -510,7 +521,7 @@ class Database {
         logsStore.add({
           billId: numericId,
           customerName: bill.customerName || 'Walk-in Customer',
-          amount: collectAmount,
+          amount: targetCollect,
           method: finalMethod,
           paymentId: paymentRow.id,
           ...chequeDetails,
@@ -527,9 +538,133 @@ class Database {
             timestamp: now
           });
         }
+
+        if (remainingExcess > 0) {
+          const normCustName = this.normalizeText(bill.customerName || '');
+          const isWalkIn = !normCustName || normCustName === this.normalizeText('Walk-in Customer');
+
+          if (isWalkIn) {
+            updatedBill.changeAmount = remainingExcess;
+            billsStore.put(updatedBill);
+          } else {
+            const custReq = customersStore.getAll();
+            custReq.onsuccess = () => {
+              const allCust = custReq.result || [];
+              const customer = allCust.find(c => this.normalizeText(c.name) === normCustName);
+
+              const allBillsReq = billsStore.getAll();
+              allBillsReq.onsuccess = () => {
+                const allBills = allBillsReq.result || [];
+                const otherDueBills = allBills.filter(b => 
+                  Number(b.id) !== numericId &&
+                  (b.billStatus || 'active') === 'active' &&
+                  this.normalizeText(b.customerName) === normCustName
+                ).map(b => {
+                  const bTot = Money.round(b.total);
+                  const bRec = Money.round(b.receivedAmount || 0);
+                  const bBal = typeof b.balanceAmount === 'number' ? Money.clampZero(b.balanceAmount) : Money.clampZero(Money.subtract(bTot, bRec));
+                  return { ...b, computedBalance: bBal };
+                }).filter(b => b.computedBalance > 0)
+                  .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+                for (const otherBill of otherDueBills) {
+                  if (remainingExcess <= 0) break;
+                  const allocate = Math.min(remainingExcess, otherBill.computedBalance);
+                  const oRec = Money.add(otherBill.receivedAmount || 0, allocate);
+                  const oBal = Money.clampZero(Money.subtract(otherBill.total, oRec));
+                  const oPayRow = {
+                    id: `pay-${now}-${Math.random().toString(36).slice(2, 6)}`,
+                    method: finalMethod,
+                    amount: allocate,
+                    timestamp: now
+                  };
+                  const oPayments = [...this.getBillPaymentsForCollection(otherBill), oPayRow];
+                  const updatedOther = {
+                    ...otherBill,
+                    receivedAmount: oRec,
+                    balanceAmount: oBal,
+                    payments: oPayments,
+                    paymentStatus: oBal > 0 ? 'due' : 'paid',
+                    updated_at: now
+                  };
+                  delete updatedOther.computedBalance;
+                  billsStore.put(updatedOther);
+
+                  logsStore.add({
+                    billId: otherBill.id,
+                    customerName: bill.customerName,
+                    amount: allocate,
+                    method: finalMethod,
+                    paymentId: oPayRow.id,
+                    action: 'collection',
+                    notes: `Cascaded from Bill #${numericId}`,
+                    beforeReceived: otherBill.receivedAmount || 0,
+                    afterReceived: oRec,
+                    timestamp: now
+                  });
+
+                  remainingExcess = Money.subtract(remainingExcess, allocate);
+                  cascadedCount++;
+                }
+
+                if (remainingExcess > 0 && customer) {
+                  const opBal = Money.clampZero(customer.openingBalance || 0);
+                  if (opBal > 0) {
+                    const opAlloc = Math.min(remainingExcess, opBal);
+                    const nextOp = Money.subtract(opBal, opAlloc);
+                    customer.openingBalance = nextOp;
+                    customer.updated_at = now;
+
+                    logsStore.add({
+                      billId: `OB-${customer.id}`,
+                      customerId: customer.id,
+                      customerName: customer.name,
+                      isOpeningBalance: true,
+                      amount: opAlloc,
+                      method: finalMethod,
+                      action: 'opening_collection',
+                      notes: `Cascaded from Bill #${numericId}`,
+                      beforeReceived: opBal,
+                      afterReceived: nextOp,
+                      timestamp: now
+                    });
+
+                    remainingExcess = Money.subtract(remainingExcess, opAlloc);
+                    openingSettled = opAlloc;
+                  }
+                }
+
+                if (remainingExcess > 0 && customer) {
+                  customer.creditBalance = Money.add(customer.creditBalance || 0, remainingExcess);
+                  customer.updated_at = now;
+                  advanceCredited = remainingExcess;
+
+                  logsStore.add({
+                    billId: `ADV-${customer.id}`,
+                    customerId: customer.id,
+                    customerName: customer.name,
+                    amount: remainingExcess,
+                    method: finalMethod,
+                    action: 'advance_credit',
+                    notes: `Excess payment saved as customer advance`,
+                    timestamp: now
+                  });
+                  remainingExcess = 0;
+                } else if (remainingExcess > 0) {
+                  updatedBill.changeAmount = remainingExcess;
+                  billsStore.put(updatedBill);
+                }
+
+                if (customer && (openingSettled > 0 || advanceCredited > 0)) {
+                  customersStore.put(customer);
+                }
+              };
+            };
+          }
+        }
       };
 
-      tx.oncomplete = () => resolve(updatedBill);
+      tx.oncomplete = () => resolve({ updatedBill, cascadedCount, openingSettled, advanceCredited });
       tx.onerror = () => reject(tx.error || new Error(abortMessage));
       tx.onabort = () => reject(new Error(abortMessage));
     });
@@ -742,6 +877,7 @@ class Database {
   async updateBillWithStockAndCollectionLog({ billId, updates, stockDeltas = [], collectionLog = null, auditLog = null }) {
     return new Promise((resolve, reject) => {
       const numericId = Number(billId);
+      const lookupId = Number.isFinite(numericId) ? numericId : billId;
       const now = new Date().getTime();
       const tx = this.db.transaction(['bills', 'products', 'collection_logs', 'audit_logs'], 'readwrite');
       const billsStore = tx.objectStore('bills');
@@ -750,7 +886,7 @@ class Database {
       const auditStore = tx.objectStore('audit_logs');
       let updatedBill = null;
 
-      const billReq = billsStore.get(numericId);
+      const billReq = billsStore.get(lookupId);
       billReq.onsuccess = () => {
         const existing = billReq.result;
         if (!existing) {
@@ -829,11 +965,14 @@ class Database {
 
       const now = new Date().getTime();
       const finalMethod = this.normalizeText(method || 'cash') || 'cash';
-      const tx = this.db.transaction(['customers', 'collection_logs', 'audit_logs'], 'readwrite');
+      const tx = this.db.transaction(['bills', 'customers', 'collection_logs', 'audit_logs'], 'readwrite');
+      const billsStore = tx.objectStore('bills');
       const customersStore = tx.objectStore('customers');
       const logsStore = tx.objectStore('collection_logs');
       const auditStore = tx.objectStore('audit_logs');
       let abortMessage = 'Failed to collect payment.';
+      let cascadedCount = 0;
+      let advanceCredited = 0;
 
       const custReq = customersStore.get(numericId);
       custReq.onsuccess = () => {
@@ -845,26 +984,20 @@ class Database {
         }
 
         const currentBalance = Money.clampZero(customer.openingBalance || 0);
-        if (Money.isGreaterThan(collectAmount, currentBalance)) {
-          abortMessage = `Amount is greater than opening due. Maximum collectable is LKR ${currentBalance.toLocaleString()}.`;
-          tx.abort();
-          return;
-        }
+        const isOverpayment = Money.isGreaterThan(collectAmount, currentBalance);
+        const targetCollect = isOverpayment ? currentBalance : collectAmount;
+        let remainingExcess = isOverpayment ? Money.subtract(collectAmount, currentBalance) : 0;
 
-        const nextBalance = Money.clampZero(Money.subtract(currentBalance, collectAmount));
-        const updatedCustomer = {
-          ...customer,
-          openingBalance: nextBalance,
-          updated_at: now
-        };
-        customersStore.put(updatedCustomer);
+        const nextBalance = Money.clampZero(Money.subtract(currentBalance, targetCollect));
+        customer.openingBalance = nextBalance;
+        customer.updated_at = now;
 
         logsStore.add({
           billId: `OB-${numericId}`,
           customerId: numericId,
           customerName: customer.name || 'Customer',
           isOpeningBalance: true,
-          amount: collectAmount,
+          amount: targetCollect,
           method: finalMethod,
           ...(finalMethod === 'cheque' ? chequeDetails : {}),
           action: 'opening_collection',
@@ -877,12 +1010,88 @@ class Database {
           action: 'collection_opening_create',
           entity: 'customer',
           entityId: numericId,
-          details: { amount: collectAmount, method: finalMethod, nextBalance },
+          details: { amount: targetCollect, method: finalMethod, nextBalance },
           timestamp: now
         });
+
+        if (remainingExcess > 0) {
+          const normCustName = this.normalizeText(customer.name || '');
+          const billsReq = billsStore.getAll();
+          billsReq.onsuccess = () => {
+            const allBills = billsReq.result || [];
+            const otherDueBills = allBills.filter(b => 
+              (b.billStatus || 'active') === 'active' &&
+              this.normalizeText(b.customerName) === normCustName
+            ).map(b => {
+              const bTot = Money.round(b.total);
+              const bRec = Money.round(b.receivedAmount || 0);
+              const bBal = typeof b.balanceAmount === 'number' ? Money.clampZero(b.balanceAmount) : Money.clampZero(Money.subtract(bTot, bRec));
+              return { ...b, computedBalance: bBal };
+            }).filter(b => b.computedBalance > 0)
+              .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+            for (const otherBill of otherDueBills) {
+              if (remainingExcess <= 0) break;
+              const allocate = Math.min(remainingExcess, otherBill.computedBalance);
+              const oRec = Money.add(otherBill.receivedAmount || 0, allocate);
+              const oBal = Money.clampZero(Money.subtract(otherBill.total, oRec));
+              const oPayRow = {
+                id: `pay-${now}-${Math.random().toString(36).slice(2, 6)}`,
+                method: finalMethod,
+                amount: allocate,
+                timestamp: now
+              };
+              const oPayments = [...this.getBillPaymentsForCollection(otherBill), oPayRow];
+              const updatedOther = {
+                ...otherBill,
+                receivedAmount: oRec,
+                balanceAmount: oBal,
+                payments: oPayments,
+                paymentStatus: oBal > 0 ? 'due' : 'paid',
+                updated_at: now
+              };
+              delete updatedOther.computedBalance;
+              billsStore.put(updatedOther);
+
+              logsStore.add({
+                billId: otherBill.id,
+                customerName: customer.name,
+                amount: allocate,
+                method: finalMethod,
+                paymentId: oPayRow.id,
+                action: 'collection',
+                notes: `Cascaded from Opening Balance of ${customer.name}`,
+                beforeReceived: otherBill.receivedAmount || 0,
+                afterReceived: oRec,
+                timestamp: now
+              });
+
+              remainingExcess = Money.subtract(remainingExcess, allocate);
+              cascadedCount++;
+            }
+
+            if (remainingExcess > 0) {
+              customer.creditBalance = Money.add(customer.creditBalance || 0, remainingExcess);
+              advanceCredited = remainingExcess;
+              logsStore.add({
+                billId: `ADV-${customer.id}`,
+                customerId: customer.id,
+                customerName: customer.name,
+                amount: remainingExcess,
+                method: finalMethod,
+                action: 'advance_credit',
+                notes: `Excess opening payment saved as customer advance`,
+                timestamp: now
+              });
+            }
+            customersStore.put(customer);
+          };
+        } else {
+          customersStore.put(customer);
+        }
       };
 
-      tx.oncomplete = () => resolve({ ok: true });
+      tx.oncomplete = () => resolve({ ok: true, cascadedCount, advanceCredited });
       tx.onerror = () => reject(tx.error || new Error(abortMessage));
       tx.onabort = () => reject(new Error(abortMessage));
     });
@@ -1019,9 +1228,11 @@ class Database {
 
   async updateCustomer(id, updates) {
     return new Promise((resolve) => {
+      const numericId = Number(id);
+      const lookupId = Number.isFinite(numericId) ? numericId : id;
       const tx = this.db.transaction('customers', 'readwrite');
       const store = tx.objectStore('customers');
-      const req = store.get(id);
+      const req = store.get(lookupId);
       req.onsuccess = (e) => {
         let customer = e.target.result;
         if (customer) {
@@ -1109,7 +1320,7 @@ class Database {
     });
   }
 
-  async upsertCustomerByName(name, phone = '', address = '', openingBalance = undefined) {
+  async upsertCustomerByName(name, phone = '', address = '', openingBalance = undefined, creditAdjustment = 0) {
     return new Promise((resolve) => {
       const normalizedName = (name || '').trim();
       if (!normalizedName) {
@@ -1133,6 +1344,9 @@ class Database {
           if (openingBalance !== undefined) {
             next.openingBalance = Money.clampZero(Money.round(openingBalance || 0));
           }
+          if (creditAdjustment) {
+            next.creditBalance = Money.clampZero(Money.add(existing.creditBalance || 0, creditAdjustment));
+          }
           store.put(next);
         } else {
           store.add({
@@ -1140,6 +1354,7 @@ class Database {
             phone: (phone || '').trim(),
             address: (address || '').trim(),
             openingBalance: openingBalance !== undefined ? Money.clampZero(Money.round(openingBalance || 0)) : 0,
+            creditBalance: creditAdjustment > 0 ? Money.clampZero(creditAdjustment) : 0,
             created_at: now,
             updated_at: now
           });
@@ -1150,6 +1365,38 @@ class Database {
     });
   }
 
+  async refundCustomerCredit(customerId) {
+    return new Promise((resolve, reject) => {
+      const numericId = Number(customerId);
+      const now = Date.now();
+      const tx = this.db.transaction(['customers', 'audit_logs'], 'readwrite');
+      const store = tx.objectStore('customers');
+      const audit = tx.objectStore('audit_logs');
+      const req = store.get(numericId);
+      req.onsuccess = () => {
+        const cust = req.result;
+        if (!cust) {
+          tx.abort();
+          reject(new Error('Customer not found.'));
+          return;
+        }
+        const refunded = Money.round(cust.creditBalance || 0);
+        cust.creditBalance = 0;
+        cust.updated_at = now;
+        store.put(cust);
+        audit.add({
+          action: 'customer_advance_refund',
+          entity: 'customer',
+          entityId: numericId,
+          details: { refundedAmount: refunded },
+          timestamp: now
+        });
+      };
+      tx.oncomplete = () => resolve({ ok: true });
+      tx.onerror = () => reject(tx.error || new Error('Failed to refund customer advance.'));
+    });
+  }
+
   async syncCustomersFromBills() {
     const bills = await this.getBills();
     for (const bill of bills) {
@@ -1157,6 +1404,471 @@ class Database {
       if (!name || name.toLowerCase() === 'walk-in customer') continue;
       await this.upsertCustomerByName(name, bill.customerPhone || '', bill.customerAddress || '');
     }
+  }
+
+  // =================== SUPPLIERS & PURCHASES ===================
+  async getSuppliers() {
+    return new Promise((resolve) => {
+      if (!this.db || !this.db.objectStoreNames.contains('suppliers')) {
+        resolve([]);
+        return;
+      }
+      const store = this.db.transaction('suppliers', 'readonly').objectStore('suppliers');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const sorted = (req.result || []).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        resolve(sorted);
+      };
+      req.onerror = () => resolve([]);
+    });
+  }
+
+  async getSupplierById(id) {
+    return new Promise((resolve) => {
+      if (!this.db || !this.db.objectStoreNames.contains('suppliers')) {
+        resolve(null);
+        return;
+      }
+      const store = this.db.transaction('suppliers', 'readonly').objectStore('suppliers');
+      const req = store.get(Number(id));
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  async addSupplier(name, phone = '', address = '', contactPerson = '', bankDetails = '', openingBalance = 0) {
+    const normalizedName = String(name || '').trim();
+    if (!normalizedName) {
+      return { ok: false, error: 'Supplier name is required.' };
+    }
+    const all = await this.getSuppliers();
+    const exists = all.some((s) => this.normalizeText(s.name) === this.normalizeText(normalizedName));
+    if (exists) {
+      return { ok: false, error: 'Supplier already exists with this name.' };
+    }
+    const parsedOpening = Money.clampZero(Money.round(openingBalance || 0));
+    return new Promise((resolve) => {
+      const tx = this.db.transaction('suppliers', 'readwrite');
+      const store = tx.objectStore('suppliers');
+      const now = Date.now();
+      const req = store.add({
+        name: normalizedName,
+        phone: (phone || '').trim(),
+        address: (address || '').trim(),
+        contactPerson: (contactPerson || '').trim(),
+        bankDetails: (bankDetails || '').trim(),
+        openingBalance: parsedOpening,
+        currentBalance: parsedOpening,
+        created_at: now,
+        updated_at: now
+      });
+      req.onsuccess = () => resolve({ ok: true, id: req.result });
+      req.onerror = () => resolve({ ok: false, error: 'Failed to add supplier.' });
+    });
+  }
+
+  async updateSupplier(id, updates = {}) {
+    const numericId = Number(id);
+    if (!numericId) return { ok: false, error: 'Invalid supplier ID.' };
+    return new Promise((resolve) => {
+      const tx = this.db.transaction('suppliers', 'readwrite');
+      const store = tx.objectStore('suppliers');
+      const getReq = store.get(numericId);
+      getReq.onsuccess = () => {
+        const supplier = getReq.result;
+        if (!supplier) {
+          resolve({ ok: false, error: 'Supplier not found.' });
+          return;
+        }
+        if (updates.name && String(updates.name).trim()) supplier.name = String(updates.name).trim();
+        if (updates.phone !== undefined) supplier.phone = String(updates.phone || '').trim();
+        if (updates.address !== undefined) supplier.address = String(updates.address || '').trim();
+        if (updates.contactPerson !== undefined) supplier.contactPerson = String(updates.contactPerson || '').trim();
+        if (updates.bankDetails !== undefined) supplier.bankDetails = String(updates.bankDetails || '').trim();
+        if (updates.openingBalance !== undefined) {
+          supplier.openingBalance = Money.clampZero(Money.round(updates.openingBalance || 0));
+        }
+        if (updates.currentBalance !== undefined) {
+          supplier.currentBalance = Money.round(updates.currentBalance || 0);
+        }
+        supplier.updated_at = Date.now();
+        const putReq = store.put(supplier);
+        putReq.onsuccess = () => resolve({ ok: true, supplier });
+        putReq.onerror = () => resolve({ ok: false, error: 'Failed to update supplier.' });
+      };
+      getReq.onerror = () => resolve({ ok: false, error: 'Failed to find supplier.' });
+    });
+  }
+
+  async deleteSupplier(id) {
+    const numericId = Number(id);
+    return new Promise((resolve) => {
+      const tx = this.db.transaction(['suppliers', 'supplier_purchases', 'supplier_payments'], 'readwrite');
+      const suppStore = tx.objectStore('suppliers');
+      const purStore = tx.objectStore('supplier_purchases');
+      const payStore = tx.objectStore('supplier_payments');
+
+      suppStore.delete(numericId);
+
+      const purReq = purStore.getAll();
+      purReq.onsuccess = () => {
+        (purReq.result || []).forEach((p) => {
+          if (Number(p.supplierId) === numericId) purStore.delete(p.id);
+        });
+      };
+      const payReq = payStore.getAll();
+      payReq.onsuccess = () => {
+        (payReq.result || []).forEach((pay) => {
+          if (Number(pay.supplierId) === numericId) payStore.delete(pay.id);
+        });
+      };
+
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  }
+
+  async getPurchases(supplierId = null) {
+    return new Promise((resolve) => {
+      if (!this.db || !this.db.objectStoreNames.contains('supplier_purchases')) {
+        resolve([]);
+        return;
+      }
+      const store = this.db.transaction('supplier_purchases', 'readonly').objectStore('supplier_purchases');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        let list = req.result || [];
+        if (supplierId) {
+          list = list.filter((p) => Number(p.supplierId) === Number(supplierId));
+        }
+        list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        resolve(list);
+      };
+      req.onerror = () => resolve([]);
+    });
+  }
+
+  async getPurchaseById(id) {
+    return new Promise((resolve) => {
+      if (!this.db || !this.db.objectStoreNames.contains('supplier_purchases')) {
+        resolve(null);
+        return;
+      }
+      const store = this.db.transaction('supplier_purchases', 'readonly').objectStore('supplier_purchases');
+      const req = store.get(Number(id));
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+  }
+
+  async addPurchase(purchaseData) {
+    return new Promise((resolve, reject) => {
+      const txStores = ['supplier_purchases', 'suppliers', 'products', 'inventory_logs', 'audit_logs'];
+      const tx = this.db.transaction(txStores, 'readwrite');
+      const purStore = tx.objectStore('supplier_purchases');
+      const suppStore = tx.objectStore('suppliers');
+      const prodStore = tx.objectStore('products');
+      const invLogStore = tx.objectStore('inventory_logs');
+      const auditStore = tx.objectStore('audit_logs');
+
+      const now = Date.now();
+      const totalAmount = Money.round(purchaseData.totalAmount || 0);
+      const paidAmount = Money.round(purchaseData.paidAmount || 0);
+      const balanceAmount = Money.clampZero(Money.subtract(totalAmount, paidAmount));
+      const autoUpdateStock = purchaseData.autoUpdateStock !== false;
+
+      const purchaseRecord = {
+        invoiceNumber: String(purchaseData.invoiceNumber || '').trim() || `PUR-${now}`,
+        supplierId: Number(purchaseData.supplierId),
+        supplierName: String(purchaseData.supplierName || '').trim(),
+        date: purchaseData.date || new Date().toISOString().slice(0, 10),
+        timestamp: purchaseData.timestamp || now,
+        items: Array.isArray(purchaseData.items) ? purchaseData.items : [],
+        totalAmount,
+        paidAmount,
+        balanceAmount,
+        paymentMethod: purchaseData.paymentMethod || (balanceAmount > 0 ? (paidAmount > 0 ? 'partially_paid' : 'credit') : 'cash'),
+        notes: String(purchaseData.notes || '').trim(),
+        autoUpdateStock,
+        status: balanceAmount > 0 ? 'due' : 'paid',
+        created_at: now
+      };
+
+      const addReq = purStore.add(purchaseRecord);
+      addReq.onsuccess = () => {
+        const purchaseId = addReq.result;
+        purchaseRecord.id = purchaseId;
+
+        // 1. Update Supplier balance if due exists
+        if (purchaseRecord.supplierId) {
+          const suppReq = suppStore.get(purchaseRecord.supplierId);
+          suppReq.onsuccess = () => {
+            const supplier = suppReq.result;
+            if (supplier) {
+              const currentDue = Money.round(supplier.currentBalance !== undefined ? supplier.currentBalance : (supplier.openingBalance || 0));
+              supplier.currentBalance = Money.add(currentDue, balanceAmount);
+              supplier.updated_at = now;
+              suppStore.put(supplier);
+            }
+          };
+        }
+
+        // 2. Auto-update product stock & cost price if enabled
+        if (autoUpdateStock && Array.isArray(purchaseRecord.items)) {
+          const prodReq = prodStore.getAll();
+          prodReq.onsuccess = () => {
+            const allProducts = prodReq.result || [];
+            purchaseRecord.items.forEach((item) => {
+              const qty = Number(item.qty) || 0;
+              const unitCost = Number(item.cost || item.price) || 0;
+              if (qty <= 0) return;
+
+              const matched = allProducts.find((p) => this.normalizeText(p.name) === this.normalizeText(item.name));
+              if (matched) {
+                const prevStock = Number(matched.stock) || 0;
+                matched.stock = prevStock + qty;
+                if (unitCost > 0) {
+                  matched.invoicePrice = unitCost;
+                }
+                matched.updated_at = now;
+                prodStore.put(matched);
+
+                invLogStore.add({
+                  productId: matched.id,
+                  productName: matched.name,
+                  change: qty,
+                  previousStock: prevStock,
+                  newStock: matched.stock,
+                  type: 'purchase_stock_in',
+                  reason: `Supplier Inward Stock: ${purchaseRecord.supplierName} (Inv #${purchaseRecord.invoiceNumber})`,
+                  invoicePrice: unitCost,
+                  timestamp: now
+                });
+              } else if (String(item.name || '').trim()) {
+                prodStore.add({
+                  name: String(item.name).trim(),
+                  stock: qty,
+                  billingPrice: Number(item.billingPrice) || unitCost * 1.2,
+                  invoicePrice: unitCost,
+                  reorderLevel: 5,
+                  created_at: now,
+                  updated_at: now
+                });
+              }
+            });
+          };
+        }
+
+        auditStore.add({
+          action: 'supplier_purchase_create',
+          entity: 'purchase',
+          entityId: purchaseId,
+          details: { supplierName: purchaseRecord.supplierName, totalAmount, paidAmount, balanceAmount },
+          timestamp: now
+        });
+      };
+
+      tx.oncomplete = () => resolve({ ok: true, id: addReq.result });
+      tx.onerror = () => reject(new Error('Failed to save purchase.'));
+    });
+  }
+
+  async deletePurchase(id) {
+    const numericId = Number(id);
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(['supplier_purchases', 'suppliers', 'products', 'inventory_logs', 'audit_logs'], 'readwrite');
+      const purStore = tx.objectStore('supplier_purchases');
+      const suppStore = tx.objectStore('suppliers');
+      const prodStore = tx.objectStore('products');
+      const invLogStore = tx.objectStore('inventory_logs');
+      const auditStore = tx.objectStore('audit_logs');
+      const now = Date.now();
+
+      const getReq = purStore.get(numericId);
+      getReq.onsuccess = () => {
+        const purchase = getReq.result;
+        if (!purchase) {
+          resolve(false);
+          return;
+        }
+
+        if (purchase.supplierId && Money.isPositive(purchase.balanceAmount)) {
+          const suppReq = suppStore.get(purchase.supplierId);
+          suppReq.onsuccess = () => {
+            const supplier = suppReq.result;
+            if (supplier) {
+              supplier.currentBalance = Money.clampZero(Money.subtract(supplier.currentBalance || 0, purchase.balanceAmount));
+              supplier.updated_at = now;
+              suppStore.put(supplier);
+            }
+          };
+        }
+
+        if (purchase.autoUpdateStock && Array.isArray(purchase.items)) {
+          const prodReq = prodStore.getAll();
+          prodReq.onsuccess = () => {
+            const allProducts = prodReq.result || [];
+            purchase.items.forEach((item) => {
+              const qty = Number(item.qty) || 0;
+              const matched = allProducts.find((p) => this.normalizeText(p.name) === this.normalizeText(item.name));
+              if (matched && qty > 0) {
+                const prev = Number(matched.stock) || 0;
+                matched.stock = Math.max(0, prev - qty);
+                matched.updated_at = now;
+                prodStore.put(matched);
+
+                invLogStore.add({
+                  productId: matched.id,
+                  productName: matched.name,
+                  change: -qty,
+                  previousStock: prev,
+                  newStock: matched.stock,
+                  type: 'purchase_stock_revert',
+                  reason: `Deleted Supplier Purchase #${purchase.invoiceNumber}`,
+                  timestamp: now
+                });
+              }
+            });
+          };
+        }
+
+        purStore.delete(numericId);
+        auditStore.add({
+          action: 'supplier_purchase_delete',
+          entity: 'purchase',
+          entityId: numericId,
+          details: { invoiceNumber: purchase.invoiceNumber, supplierName: purchase.supplierName },
+          timestamp: now
+        });
+      };
+
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(new Error('Failed to delete purchase.'));
+    });
+  }
+
+  async getSupplierPayments(supplierId = null) {
+    return new Promise((resolve) => {
+      if (!this.db || !this.db.objectStoreNames.contains('supplier_payments')) {
+        resolve([]);
+        return;
+      }
+      const store = this.db.transaction('supplier_payments', 'readonly').objectStore('supplier_payments');
+      const req = store.getAll();
+      req.onsuccess = () => {
+        let list = req.result || [];
+        if (supplierId) {
+          list = list.filter((p) => Number(p.supplierId) === Number(supplierId));
+        }
+        list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        resolve(list);
+      };
+      req.onerror = () => resolve([]);
+    });
+  }
+
+  async addSupplierPayment({ supplierId, amount, method = 'cash', chequeDetails = {}, reference = '', date = null }) {
+    const numericId = Number(supplierId);
+    const payAmount = Money.round(amount);
+    if (!numericId || payAmount <= 0) {
+      return { ok: false, error: 'Enter a valid payment amount.' };
+    }
+
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(['suppliers', 'supplier_payments', 'audit_logs'], 'readwrite');
+      const suppStore = tx.objectStore('suppliers');
+      const payStore = tx.objectStore('supplier_payments');
+      const auditStore = tx.objectStore('audit_logs');
+      const now = Date.now();
+      const dateStr = date || new Date().toISOString().slice(0, 10);
+
+      const suppReq = suppStore.get(numericId);
+      suppReq.onsuccess = () => {
+        const supplier = suppReq.result;
+        if (!supplier) {
+          tx.abort();
+          resolve({ ok: false, error: 'Supplier not found.' });
+          return;
+        }
+
+        const prevBalance = Money.round(supplier.currentBalance !== undefined ? supplier.currentBalance : (supplier.openingBalance || 0));
+        const nextBalance = Money.subtract(prevBalance, payAmount);
+        supplier.currentBalance = nextBalance;
+        supplier.updated_at = now;
+        suppStore.put(supplier);
+
+        const paymentRecord = {
+          supplierId: numericId,
+          supplierName: supplier.name,
+          amount: payAmount,
+          method,
+          ...(method === 'cheque' ? chequeDetails : {}),
+          reference: String(reference || '').trim(),
+          date: dateStr,
+          timestamp: now,
+          beforeBalance: prevBalance,
+          afterBalance: nextBalance
+        };
+
+        const addReq = payStore.add(paymentRecord);
+        addReq.onsuccess = () => {
+          auditStore.add({
+            action: 'supplier_payment_create',
+            entity: 'supplier_payment',
+            entityId: addReq.result,
+            details: { supplierName: supplier.name, amount: payAmount, method, nextBalance },
+            timestamp: now
+          });
+        };
+      };
+
+      tx.oncomplete = () => resolve({ ok: true });
+      tx.onerror = () => reject(new Error('Failed to record supplier payment.'));
+    });
+  }
+
+  async deleteSupplierPayment(id) {
+    const numericId = Number(id);
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(['suppliers', 'supplier_payments', 'audit_logs'], 'readwrite');
+      const suppStore = tx.objectStore('suppliers');
+      const payStore = tx.objectStore('supplier_payments');
+      const auditStore = tx.objectStore('audit_logs');
+      const now = Date.now();
+
+      const getReq = payStore.get(numericId);
+      getReq.onsuccess = () => {
+        const payment = getReq.result;
+        if (!payment) {
+          resolve(false);
+          return;
+        }
+
+        if (payment.supplierId && Money.isPositive(payment.amount)) {
+          const suppReq = suppStore.get(payment.supplierId);
+          suppReq.onsuccess = () => {
+            const supplier = suppReq.result;
+            if (supplier) {
+              supplier.currentBalance = Money.add(supplier.currentBalance || 0, payment.amount);
+              supplier.updated_at = now;
+              suppStore.put(supplier);
+            }
+          };
+        }
+
+        payStore.delete(numericId);
+        auditStore.add({
+          action: 'supplier_payment_delete',
+          entity: 'supplier_payment',
+          entityId: numericId,
+          details: { supplierName: payment.supplierName, amount: payment.amount },
+          timestamp: now
+        });
+      };
+
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(new Error('Failed to delete payment.'));
+    });
   }
 
   async saveBill() {
@@ -1258,8 +1970,9 @@ class Database {
 
   async getBillById(id) {
     return new Promise((resolve) => {
+      const numericId = Number(id);
       const store = this.db.transaction('bills', 'readonly').objectStore('bills');
-      const req = store.get(id);
+      const req = store.get(Number.isFinite(numericId) ? numericId : id);
       req.onsuccess = () => resolve(this.normalizeBillMoney(req.result) || null);
       req.onerror = () => resolve(null);
     });
@@ -1492,14 +2205,17 @@ class Database {
   }
 
   async exportAllData() {
-    const [products, customers, bills, collectionLogs, inventoryLogs, expenses, auditLogs] = await Promise.all([
+    const [products, customers, bills, collectionLogs, inventoryLogs, expenses, auditLogs, suppliers, supplierPurchases, supplierPayments] = await Promise.all([
       this.getProducts(true),
       this.getCustomers(),
       this.getBills(),
       this.getCollectionLogs(),
       this.getInventoryLogs(),
       this.getExpenses(),
-      this.getAuditLogs()
+      this.getAuditLogs(),
+      this.getSuppliers(),
+      this.getPurchases(),
+      this.getSupplierPayments()
     ]);
     return {
       app: 'LynkBay Cashew Billing',
@@ -1512,7 +2228,10 @@ class Database {
         collectionLogs,
         inventoryLogs,
         expenses,
-        auditLogs
+        auditLogs,
+        suppliers,
+        supplier_purchases: supplierPurchases,
+        supplier_payments: supplierPayments
       }
     };
   }
@@ -1553,9 +2272,11 @@ class Database {
     }
 
     const data = payload.data;
-    ['products', 'customers', 'bills', 'collectionLogs', 'inventoryLogs', 'expenses', 'auditLogs'].forEach((key) => {
-      this.validateBackupRecordList(key, data[key] || []);
-      this.validateUniqueIds(key, data[key] || []);
+    ['products', 'customers', 'bills', 'collectionLogs', 'inventoryLogs', 'expenses', 'auditLogs', 'suppliers', 'supplier_purchases', 'supplier_payments'].forEach((key) => {
+      if (data[key] !== undefined) {
+        this.validateBackupRecordList(key, data[key] || []);
+        this.validateUniqueIds(key, data[key] || []);
+      }
     });
 
     (data.products || []).forEach((product) => {
@@ -1587,6 +2308,9 @@ class Database {
     const inventoryLogs = Array.isArray(payload.data.inventoryLogs) ? payload.data.inventoryLogs : [];
     const expenses = Array.isArray(payload.data.expenses) ? payload.data.expenses : [];
     const auditLogs = Array.isArray(payload.data.auditLogs) ? payload.data.auditLogs : [];
+    const suppliers = Array.isArray(payload.data.suppliers) ? payload.data.suppliers : [];
+    const supplierPurchases = Array.isArray(payload.data.supplier_purchases) ? payload.data.supplier_purchases : (Array.isArray(payload.data.supplierPurchases) ? payload.data.supplierPurchases : []);
+    const supplierPayments = Array.isArray(payload.data.supplier_payments) ? payload.data.supplier_payments : (Array.isArray(payload.data.supplierPayments) ? payload.data.supplierPayments : []);
 
     // Preserve rollback snapshots before clearing settings
     const rollbacks = await this.getImportRollbacks();
@@ -1596,7 +2320,12 @@ class Database {
       // Include 'settings' so the stale bill_counter and rollback snapshots
       // from the previous session are cleared. recalculateBillCounter() below
       // will re-derive the correct counter from the imported bills.
-      const tx = this.db.transaction(['products', 'customers', 'bills', 'collection_logs', 'inventory_logs', 'expenses', 'audit_logs', 'settings'], 'readwrite');
+      const storeNames = ['products', 'customers', 'bills', 'collection_logs', 'inventory_logs', 'expenses', 'audit_logs', 'settings'];
+      if (this.db.objectStoreNames.contains('suppliers')) storeNames.push('suppliers');
+      if (this.db.objectStoreNames.contains('supplier_purchases')) storeNames.push('supplier_purchases');
+      if (this.db.objectStoreNames.contains('supplier_payments')) storeNames.push('supplier_payments');
+
+      const tx = this.db.transaction(storeNames, 'readwrite');
       const productsStore = tx.objectStore('products');
       const customersStore = tx.objectStore('customers');
       const billsStore = tx.objectStore('bills');
@@ -1622,6 +2351,22 @@ class Database {
       inventoryLogs.forEach((item) => inventoryLogsStore.put(item));
       expenses.forEach((item) => expensesStore.put(item));
       auditLogs.forEach((item) => auditLogsStore.put(item));
+
+      if (this.db.objectStoreNames.contains('suppliers')) {
+        const suppStore = tx.objectStore('suppliers');
+        suppStore.clear();
+        suppliers.forEach((item) => suppStore.put(item));
+      }
+      if (this.db.objectStoreNames.contains('supplier_purchases')) {
+        const purStore = tx.objectStore('supplier_purchases');
+        purStore.clear();
+        supplierPurchases.forEach((item) => purStore.put(item));
+      }
+      if (this.db.objectStoreNames.contains('supplier_payments')) {
+        const payStore = tx.objectStore('supplier_payments');
+        payStore.clear();
+        supplierPayments.forEach((item) => payStore.put(item));
+      }
 
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(new Error('Failed to import backup.'));
@@ -1665,6 +2410,7 @@ const REMOTE_DB_METHODS = [
   'renameCustomerInBills',
   'addCustomer',
   'deleteCustomer',
+  'refundCustomerCredit',
   'upsertCustomerByName',
   'syncCustomersFromBills',
   'deleteBillAndReturnStock',
@@ -1690,7 +2436,19 @@ const REMOTE_DB_METHODS = [
   'getImportRollbacks',
   'clearImportRollback',
   'exportAllData',
-  'importAllData'
+  'importAllData',
+  'getSuppliers',
+  'getSupplierById',
+  'addSupplier',
+  'updateSupplier',
+  'deleteSupplier',
+  'getPurchases',
+  'getPurchaseById',
+  'addPurchase',
+  'deletePurchase',
+  'getSupplierPayments',
+  'addSupplierPayment',
+  'deleteSupplierPayment'
 ];
 
 class SyncCapableDatabase extends Database {

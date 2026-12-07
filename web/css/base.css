@@ -102,6 +102,14 @@ input {
   font-family: inherit;
 }
 
+input[type="text"]::-ms-clear,
+input[type="number"]::-ms-clear,
+input[type="text"]::-webkit-search-cancel-button,
+input[type="number"]::-webkit-search-cancel-button {
+  display: none;
+  -webkit-appearance: none;
+}
+
 input,
 select,
 textarea {

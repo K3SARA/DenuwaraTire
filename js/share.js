@@ -158,7 +158,7 @@ class ShareManager {
   }
 
   methodLabel(method) {
-    const labels = { cash: 'Cash', card: 'Card', bank: 'Bank Transfer', cheque: 'Cheque', credit: 'Credit', multiple: 'Multiple' };
+    const labels = { cash: 'Cash', card: 'PMT', pmt: 'PMT', bank: 'Bank Transfer', cheque: 'Cheque', credit: 'Credit', advance: 'Customer Advance', multiple: 'Multiple' };
     return labels[String(method || '').toLowerCase()] || String(method || 'Payment');
   }
   formatBillText() {
@@ -196,6 +196,7 @@ class ShareManager {
     const received = Money.round(b.receivedAmount || 0);
     const currentBillOutstand = Money.clampZero(Money.subtract(billValue, received));
     const totalDue = Money.clampZero(Money.subtract(totalPayable, received));
+    const dueAging = Money.isPositive(totalDue) ? this.getDueAgingInfo(b) : null;
     const billDateStr = b.date || (b.timestamp ? new Date(b.timestamp).toISOString().slice(0, 10) : '');
     const billStatus = b.billStatus || 'active';
     const paymentMethod = this.getPaymentMethod(b);
@@ -209,7 +210,9 @@ class ShareManager {
       text += `Opening Outstand: LKR ${this.formatCurrency(openingOutstand)}\n`;
     }
     if (showPreviousDueRow) {
-      text += `Previous Due: LKR ${this.formatCurrency(previousBillDue)}\n`;
+      const ageSuffix = dueAging && dueAging.diffDays > 0 ? ` • ${dueAging.ageText}` : '';
+      const dueInfo = dueAging ? ` (Due: ${dueAging.dateStr}${ageSuffix})` : '';
+      text += `Previous Due: LKR ${this.formatCurrency(previousBillDue)}${dueInfo}\n`;
     }
     if (Money.isPositive(totalPriorOutstand)) {
       text += `Total Payable: LKR ${this.formatCurrency(totalPayable)}\n`;
@@ -221,6 +224,7 @@ class ShareManager {
     }
     text += `*Total Due: LKR ${this.formatCurrency(totalDue)}*\n`;
     if (Money.isPositive(change)) text += `Change: LKR ${this.formatCurrency(change)}\n`;
+    if (Money.isPositive(b.advanceCredited)) text += `Advance Credited: LKR ${this.formatCurrency(b.advanceCredited)}\n`;
     const payments = this.getPayments(b).filter((payment) => Number(payment.amount) > 0);
     if (payments.length > 1 || paymentMethod === 'multiple') {
       text += `Payment Methods:\n`;
@@ -251,6 +255,47 @@ class ShareManager {
     return text;
   }
 
+  getDueAgingInfo(bill, asOfDate = new Date()) {
+    if (!bill) return null;
+    const rawDate = bill.dueDate || bill.date || (bill.timestamp ? new Date(bill.timestamp) : null);
+    if (!rawDate) return null;
+
+    let billDate = null;
+    if (typeof rawDate === 'string' && /^\d{4}-\d{2}-\d{2}/.test(rawDate)) {
+      const parts = rawDate.slice(0, 10).split('-').map(Number);
+      billDate = new Date(parts[0], parts[1] - 1, parts[2]);
+    } else {
+      billDate = new Date(rawDate);
+    }
+    if (isNaN(billDate.getTime())) return null;
+
+    const dToday = new Date(asOfDate.getFullYear(), asOfDate.getMonth(), asOfDate.getDate());
+    const dBill = new Date(billDate.getFullYear(), billDate.getMonth(), billDate.getDate());
+
+    const diffMs = dToday.getTime() - dBill.getTime();
+    const diffDays = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+
+    const y = billDate.getFullYear();
+    const m = String(billDate.getMonth() + 1).padStart(2, '0');
+    const d = String(billDate.getDate()).padStart(2, '0');
+    const dateStr = `${y}-${m}-${d}`;
+
+    let ageText = '';
+    if (diffDays === 0) {
+      ageText = 'Today';
+    } else if (diffDays === 1) {
+      ageText = '1 day old';
+    } else {
+      ageText = `${diffDays} days old`;
+    }
+
+    return {
+      dateStr,
+      diffDays,
+      ageText
+    };
+  }
+
   buildPrintHtml(bill, options = {}) {
     const format = options.format || 'a5';
     if (format === '80mm') {
@@ -269,7 +314,7 @@ class ShareManager {
         balance: 'Balance', change: 'Change', paymentMethods: 'Payment Methods', chequeAmount: 'Cheque Amount', chequeDate: 'Cheque Date',
         chequeNo: 'Cheque No', bank: 'Bank', paymentMethod: 'Payment Method', paymentStatus: 'Payment Status', billStatus: 'Bill Status',
         terms: 'Goods received in good condition.', thankYou: 'Thank you for doing business with us.', poweredBy: 'Denuwara Tyre Care',
-        cash: 'Cash', card: 'Card', bankTransfer: 'Bank Transfer', cheque: 'Cheque', credit: 'Credit', multiple: 'Multiple',
+        cash: 'Cash', card: 'PMT', bankTransfer: 'Bank Transfer', cheque: 'Cheque', credit: 'Credit', multiple: 'Multiple',
         due: 'Due', paid: 'Paid', active: 'Active', cancelled: 'Cancelled', refunded: 'Refunded',
         totalAmount: 'TOTAL AMOUNT', openingBalance: 'Opening Outstand', openingOutstand: 'Opening Outstand', previousDue: 'Previous Due', totalPayable: 'Total Payable', totalDue: 'Total Due', paidAmount: 'Paid Amount'
       },
@@ -296,8 +341,8 @@ class ShareManager {
     }[language];
     const t = (key) => translations[key] || key;
     const localizedMethodLabel = (method) => {
-      const key = ({ cash: 'cash', card: 'card', bank: 'bankTransfer', bank_transfer: 'bankTransfer', cheque: 'cheque', credit: 'credit', multiple: 'multiple' })[String(method || '').toLowerCase()];
-      return key ? t(key) : String(method || '-');
+      const key = ({ cash: 'cash', card: 'card', pmt: 'card', bank: 'bankTransfer', bank_transfer: 'bankTransfer', cheque: 'cheque', credit: 'credit', advance: 'Customer Advance', multiple: 'multiple' })[String(method || '').toLowerCase()];
+      return key ? (translations[key] || key) : String(method || '-');
     };
     const localizeStatus = (status) => {
       const key = String(status || '').toLowerCase();
@@ -365,6 +410,7 @@ class ShareManager {
 
     const totalDue = Money.clampZero(Money.subtract(totalPayable, received));
     const totalDueSplit = this.splitRsCts(totalDue);
+    const dueAging = Money.isPositive(totalDue) ? this.getDueAgingInfo(b) : null;
 
     const payments = this.getPayments(b).filter((payment) => Number(payment.amount) > 0);
     const paymentRowsCount = payments.length > 1 ? payments.length : 1;
@@ -645,35 +691,16 @@ class ShareManager {
   }
 
   .a5-biz-card {
-    width: 63mm;
+    width: 62mm;
     border: 1.5px solid #7d1838;
     border-radius: 6px;
-    padding: 2px 4px;
-    text-align: center;
+    padding: 3px 5px;
     background: #fff;
     flex-shrink: 0;
-  }
-  .a5-biz-name {
-    font-size: 13px;
-    font-weight: 900;
-    color: #7d1838;
-    letter-spacing: 0.5px;
-    line-height: 1.1;
-    -webkit-text-stroke: 0.75px #7d1838;
-  }
-  .a5-biz-addr {
-    font-size: 9.5px;
-    color: #222;
-    font-weight: 700;
-    margin-top: 1px;
-    line-height: 1.1;
-  }
-  .a5-biz-contact-row {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    margin-top: 2px;
+    gap: 7px;
   }
   .a5-biz-logo {
     display: inline-flex;
@@ -682,18 +709,44 @@ class ShareManager {
     flex-shrink: 0;
   }
   .a5-biz-logo svg {
-    width: 19px;
-    height: 19px;
+    width: 38px;
+    height: 38px;
     display: block;
   }
+  .a5-biz-details {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+  .a5-biz-name {
+    font-size: 12.5px;
+    font-weight: 900;
+    color: #7d1838;
+    letter-spacing: 0.4px;
+    line-height: 1.15;
+    -webkit-text-stroke: 0.65px #7d1838;
+    white-space: nowrap;
+  }
+  .a5-biz-addr {
+    font-size: 9px;
+    color: #222;
+    font-weight: 700;
+    margin-top: 1px;
+    line-height: 1.15;
+    white-space: nowrap;
+  }
   .a5-biz-phones {
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 800;
     color: #111;
-    line-height: 1;
-    text-align: left;
+    line-height: 1.15;
+    text-align: center;
     letter-spacing: 0.2px;
     white-space: nowrap;
+    margin-top: 2px;
   }
 
   .a5-table-wrap {
@@ -780,6 +833,27 @@ class ShareManager {
     border-radius: 3px;
     padding: 1px 6px;
     letter-spacing: 0.3px;
+    white-space: nowrap;
+    line-height: 1.2;
+  }
+  .ft-due-desc-wrap {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding-right: 8px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .ft-due-date-tag {
+    font-size: 10px;
+    font-weight: 800;
+    color: #b91c1c;
+    background: #fef2f2;
+    border: 1px solid #fca5a5;
+    border-radius: 3px;
+    padding: 1px 6px;
+    letter-spacing: 0.2px;
     white-space: nowrap;
     line-height: 1.2;
   }
@@ -990,15 +1064,15 @@ class ShareManager {
         </div>
 
         <div class="a5-biz-card">
-          <div class="a5-biz-name"><strong>${this.escapeHtml(this.businessName)}</strong></div>
-          <div class="a5-biz-addr">${this.escapeHtml(this.businessAddress)}</div>
-          <div class="a5-biz-contact-row">
-            <div class="a5-biz-logo">
-              <svg viewBox="0 0 28 28" width="19" height="19" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <path d="M 14 3 C 8.5 3 4 7.5 4 13 C 4 14.9 4.5 16.7 5.4 18.2 L 3.8 23.8 L 9.6 22.3 C 10.9 23 12.4 23.4 14 23.4 C 19.5 23.4 24 18.8 24 13 C 24 7.3 19.5 3 14 3 Z" stroke="#7d1838" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="#fff" />
-                <text x="14" y="13" text-anchor="middle" dominant-baseline="central" alignment-baseline="central" font-family="'SamsungOne', Arial, sans-serif" font-weight="800" font-size="16" fill="#7d1838" stroke="#7d1838" stroke-width="0.45" stroke-linejoin="round">D</text>
-              </svg>
-            </div>
+          <div class="a5-biz-logo">
+            <svg viewBox="0 0 28 28" width="38" height="38" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M 14 3 C 8.5 3 4 7.5 4 13 C 4 14.9 4.5 16.7 5.4 18.2 L 3.8 23.8 L 9.6 22.3 C 10.9 23 12.4 23.4 14 23.4 C 19.5 23.4 24 18.8 24 13 C 24 7.3 19.5 3 14 3 Z" stroke="#7d1838" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="#fff" />
+              <text x="14" y="13" text-anchor="middle" dominant-baseline="central" alignment-baseline="central" font-family="'SamsungOne', Arial, sans-serif" font-weight="800" font-size="16" fill="#7d1838" stroke="#7d1838" stroke-width="0.45" stroke-linejoin="round">D</text>
+            </svg>
+          </div>
+          <div class="a5-biz-details">
+            <div class="a5-biz-name"><strong>${this.escapeHtml(this.businessName)}</strong></div>
+            <div class="a5-biz-addr">${this.escapeHtml(this.businessAddress)}</div>
             <div class="a5-biz-phones">
               ${phonesHtml}
             </div>
@@ -1066,8 +1140,15 @@ class ShareManager {
             <tr class="a5-tfoot-row a5-tfoot-prevdue">
               <td class="col-no">&nbsp;</td>
               <td class="col-qty">&nbsp;</td>
-              <td class="col-desc-footer" colspan="2" style="text-align: right; padding-right: 8px;">
-                <span class="ft-sub-title">${t('previousDue')}</span>
+              <td class="col-desc-footer" colspan="2">
+                <div class="ft-due-desc-wrap">
+                  ${dueAging ? `
+                    <span class="ft-due-date-tag">
+                      Due: ${dueAging.dateStr} (${dueAging.ageText})
+                    </span>
+                  ` : ''}
+                  <span class="ft-sub-title">${t('previousDue')}</span>
+                </div>
               </td>
               <td class="col-amt-rs ft-sub-rs">${prevDueSplit.rs}</td>
               <td class="col-amt-cts ft-sub-cts">${prevDueSplit.cts}</td>
@@ -1125,6 +1206,16 @@ class ShareManager {
               <td class="col-amt-rs ft-sub-rs" style="font-weight: 900; color: #7d1838;">${totalDueSplit.rs}</td>
               <td class="col-amt-cts ft-sub-cts" style="font-weight: 900; color: #7d1838;">${totalDueSplit.cts}</td>
             </tr>
+            ${Money.isPositive(b.advanceCredited) ? `
+            <tr class="a5-tfoot-row">
+              <td class="col-no">&nbsp;</td>
+              <td class="col-qty">&nbsp;</td>
+              <td class="col-desc-footer" colspan="2" style="text-align: right; padding-right: 8px;">
+                <span class="ft-sub-title" style="color: #047857; font-weight: 700;">Advance Credited</span>
+              </td>
+              <td class="col-amt-rs ft-sub-rs" style="color: #047857; font-weight: 700;">${this.splitRsCts(b.advanceCredited).rs}</td>
+              <td class="col-amt-cts ft-sub-cts" style="color: #047857; font-weight: 700;">${this.splitRsCts(b.advanceCredited).cts}</td>
+            </tr>` : ''}
           </tfoot>
         </table>
       </div>
@@ -1309,7 +1400,7 @@ class ShareManager {
         balance: 'Balance', change: 'Change', paymentMethods: 'Payment Methods', chequeAmount: 'Cheque Amount', chequeDate: 'Cheque Date',
         chequeNo: 'Cheque No', bank: 'Bank', paymentMethod: 'Payment Method', paymentStatus: 'Payment Status', billStatus: 'Bill Status',
         terms: 'Goods received in good condition.', thankYou: 'Thank you for doing business with us.', poweredBy: 'Denuwara Tyre Care',
-        cash: 'Cash', card: 'Card', bankTransfer: 'Bank Transfer', cheque: 'Cheque', credit: 'Credit', multiple: 'Multiple',
+        cash: 'Cash', card: 'PMT', bankTransfer: 'Bank Transfer', cheque: 'Cheque', credit: 'Credit', multiple: 'Multiple',
         due: 'Due', paid: 'Paid', active: 'Active', cancelled: 'Cancelled', refunded: 'Refunded',
         totalAmount: 'Total Amount', openingBalance: 'Opening Outstand', openingOutstand: 'Opening Outstand', previousDue: 'Previous Due', totalPayable: 'Total Payable', totalDue: 'Total Due', paidAmount: 'Paid Amount'
       },
@@ -1336,8 +1427,8 @@ class ShareManager {
     }[language];
     const t = (key) => translations[key] || key;
     const localizedMethodLabel = (method) => {
-      const key = ({ cash: 'cash', card: 'card', bank: 'bankTransfer', bank_transfer: 'bankTransfer', cheque: 'cheque', credit: 'credit', multiple: 'multiple' })[String(method || '').toLowerCase()];
-      return key ? t(key) : String(method || '-');
+      const key = ({ cash: 'cash', card: 'card', pmt: 'card', bank: 'bankTransfer', bank_transfer: 'bankTransfer', cheque: 'cheque', credit: 'credit', advance: 'Customer Advance', multiple: 'multiple' })[String(method || '').toLowerCase()];
+      return key ? (translations[key] || key) : String(method || '-');
     };
     const localizeStatus = (status) => {
       const key = String(status || '').toLowerCase();
@@ -1407,6 +1498,7 @@ class ShareManager {
     const received = Money.round(b.receivedAmount || 0);
     const currentBillOutstand = Money.clampZero(Money.subtract(billValue, received));
     const totalDue = Money.clampZero(Money.subtract(totalPayable, received));
+    const dueAging = Money.isPositive(totalDue) ? this.getDueAgingInfo(b) : null;
     const change = Money.clampZero(b.changeAmount || Money.subtract(received, totalPayable));
     const billStatus = b.billStatus || 'active';
     const paymentMethod = this.getPaymentMethod(b);
@@ -1710,11 +1802,15 @@ class ShareManager {
     <div class="totals">
       <div class="row"><span>${t('totalAmount')}</span><strong>${this.formatCurrency(billValue)}</strong></div>
       ${showOpeningRow ? `<div class="row"><span>${t('openingOutstand')}</span><strong>${this.formatCurrency(openingOutstand)}</strong></div>` : ''}
-      ${showPreviousDueRow ? `<div class="row"><span>${t('previousDue')}</span><strong>${this.formatCurrency(previousBillDue)}</strong></div>` : ''}
+      ${showPreviousDueRow ? `<div class="row"><span>${t('previousDue')} ${dueAging ? `<span class="paid-date-tag" style="color: #b91c1c; border-color: #fca5a5; background: #fef2f2; margin-left: 4px;">(${dueAging.dateStr} &bull; ${dueAging.diffDays > 0 ? `${dueAging.diffDays}d old` : 'Today'})</span>` : ''}</span><strong>${this.formatCurrency(previousBillDue)}</strong></div>` : ''}
       ${showPayableRow ? `<div class="row"><span>${t('totalPayable')}</span><strong>${this.formatCurrency(totalPayable)}</strong></div>` : ''}
       ${hasChequePayment ? '' : `<div class="row"><span>${t('paidAmount')} ${received > 0 ? `<span class="paid-date-tag">(${this.escapeHtml(b.date || dateStr)})</span>` : ''}</span><span>${this.formatCurrency(received)}</span></div>`}
-      <div class="row"><span>${t('totalDue')}</span><strong>${this.formatCurrency(totalDue)}</strong></div>
+      <div class="row">
+        <span>${t('totalDue')}</span>
+        <strong style="color: #7d1838;">${this.formatCurrency(totalDue)}</strong>
+      </div>
       ${Money.isPositive(change) ? `<div class="row"><span>${t('change')}</span><span>${this.formatCurrency(change)}</span></div>` : ''}
+      ${Money.isPositive(b.advanceCredited) ? `<div class="row"><span>Advance Credited</span><strong>${this.formatCurrency(b.advanceCredited)}</strong></div>` : ''}
       ${paymentRows}
       ${paymentRows ? '' : `<div class="row"><span>${t('paymentMethod')}</span><span>${this.escapeHtml(paymentLabel)}</span></div>`}
       ${hasChequePayment ? '' : `<div class="row"><span>${t('paymentStatus')}</span><span>${this.escapeHtml(localizeStatus(paymentStatus))}</span></div>`}
