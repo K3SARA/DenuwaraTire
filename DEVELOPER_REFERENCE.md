@@ -41,8 +41,7 @@ LynkBay Cashew Billing App/
 │   ├── reports.js         # Report generation
 │   ├── pdf.js             # PDF export
 │   ├── share.js           # Sharing functionality
-│   ├── receipt-print.js   # Receipt printing
-│   └── clear-inputs.js    # Form utilities
+│   └── receipt-print.js   # Receipt printing
 ├── icons/
 │   └── logo.png          # App icon
 └── tests/

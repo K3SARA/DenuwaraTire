@@ -83,7 +83,6 @@ class App {
       if (
         btn.hasAttribute('data-no-loading') ||
         btn.classList.contains('modal-handle') ||
-        btn.classList.contains('clear-input-btn') ||
         btn.classList.contains('theme-toggle') ||
         btn.id === 'theme-toggle'
       ) {
@@ -151,7 +150,6 @@ class App {
     if (window.collectionPage) window.collectionPage.init();
     if (window.reportsView) window.reportsView.init();
     if (window.expensesPage) window.expensesPage.init();
-    if (window.clearInputs) window.clearInputs.init();
     this.bindBackupButtons();
     this.bindThemeToggle();
     this.updateThemeToggle();

@@ -34,8 +34,7 @@ root/
 │   ├── reports.js                # Report generation
 │   ├── pdf.js                    # PDF export functionality
 │   ├── share.js                  # Bill sharing features
-│   ├── receipt-print.js          # Receipt printing logic
-│   └── clear-inputs.js           # Form utility functions
+│   └── receipt-print.js          # Receipt printing logic
 ├── icons/                        # Brand assets
 │   └── logo.png                  # App icon (512x512)
 └── tests/                        # Test suite

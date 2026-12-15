@@ -33,7 +33,6 @@ const ASSETS = [
   './js/inventory.js?v=142',
   './js/share.js?v=142',
   './js/receipt-print.js?v=142',
-  './js/clear-inputs.js?v=132',
   './icons/logo-print.png'
 ];
 
